@@ -30,6 +30,7 @@
 #include "PlayerbotSecurity.h"
 #include "PlayerbotTextMgr.h"
 #include "SpellAuras.h"
+#include "SpellHistory.h"
 #include "Util.h"
 #include "WorldPacket.h"
 
@@ -544,6 +545,7 @@ public:
     Item* FindAmmo() const;
     Item* FindBandage() const;
     Item* FindOpenableItem() const;
+    Item* FindOpenJunkItem() const;
     Item* FindLockedItem() const;
     Item* FindConsumable(uint32 itemId) const;
     Item* FindStoneFor(Item* weapon) const;

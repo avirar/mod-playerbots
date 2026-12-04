@@ -93,7 +93,12 @@ bool OpenItemAction::Execute(Event /*event*/)
     Item* key = nullptr;
     Item* locked = FindLockedItemWithKey(bot, key);
     if (!locked)
+    {
+        if (Item* junk = botAI->FindOpenJunkItem())
+            return UseItemAuto(junk);
+
         return false;
+    }
 
     UseItemAction useItem(botAI);
     if (!useItem.UseItemOnItem(key, locked))
