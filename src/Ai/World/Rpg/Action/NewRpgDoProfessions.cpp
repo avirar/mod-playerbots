@@ -579,7 +579,7 @@ Item* FindEnchantTarget(Player* bot, SpellInfo const* spellInfo, bool allowGear,
 bool TryBasicCampfire(PlayerbotAI* botAI, Player* bot, NewRpgInfo::DoProfessions& data, uint32 focusId)
 {
     if (focusId != COOKING_FIRE_FOCUS || !bot->HasSpell(BASIC_CAMPFIRE_SPELL) ||
-        bot->HasSpellCooldown(BASIC_CAMPFIRE_SPELL))
+        bot->GetSpellHistory()->HasCooldown(BASIC_CAMPFIRE_SPELL))
         return false;
 
     if (!MakeReadyToCraft(botAI, bot))
@@ -1350,7 +1350,7 @@ bool NewRpgDoProfessionsAction::RunPendingCrafts(NewRpgInfo::DoProfessions& data
     }
 
     // A dependency cast can briefly be on cooldown; wait instead of throwing the plan away.
-    if (bot->HasSpellCooldown(step.spellId))
+    if (bot->GetSpellHistory()->HasCooldown(step.spellId))
         return true;
 
     for (uint8 t = 0; t < 2; ++t)
@@ -1752,7 +1752,7 @@ bool NewRpgDoProfessionsAction::Execute(Event /*event*/)
 
             hasReagents = hasReagents && bagCount(craft->reagents[r]) >= uint32(craft->reagentCounts[r]) + reserved;
         }
-        if (!hasAnyReagent || bot->HasSpellCooldown(spellId))
+        if (!hasAnyReagent || bot->GetSpellHistory()->HasCooldown(spellId))
             continue;
 
         bool hasTools = true;

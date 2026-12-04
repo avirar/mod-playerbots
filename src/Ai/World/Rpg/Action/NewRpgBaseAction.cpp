@@ -210,7 +210,8 @@ bool HasCraftableProfessionRecipe(PlayerbotAI* botAI, uint32 skillLine, NearbyVe
             if (NewRpgHelpers::GetProfessionConversionSkillLine(spellId) != skillLine)
                 continue;
 
-            if (!bot->HasSpellCooldown(spellId) && NewRpgHelpers::HasProfessionConversionInput(botAI, spellId))
+            if (!bot->GetSpellHistory()->HasCooldown(spellId) &&
+                NewRpgHelpers::HasProfessionConversionInput(botAI, spellId))
                 hasConversion = true;
             continue;
         }
@@ -274,7 +275,7 @@ bool HasCraftableProfessionRecipe(PlayerbotAI* botAI, uint32 skillLine, NearbyVe
                 break;
             }
         }
-        if (!hasTools || bot->HasSpellCooldown(spellId))
+        if (!hasTools || bot->GetSpellHistory()->HasCooldown(spellId))
             continue;
 
         return true;
