@@ -149,6 +149,7 @@ bool PlayerbotAIConfig::Initialize()
     }
     BlessingRefreshThresholdSeconds =
         sConfigMgr->GetOption<uint32>("Playerbots.BlessingRefreshThresholdSeconds", 60);
+    PostLoginBuffGraceSeconds = sConfigMgr->GetOption<uint32>("Playerbots.PostLoginBuffGraceSeconds", 300);
     switch (sConfigMgr->GetOption<uint32>("Playerbots.AutoPartyBuffs", 2))
     {
         case 0:

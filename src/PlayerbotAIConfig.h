@@ -121,6 +121,7 @@ public:
     uint32 SaveManaThreshold;
     AutoPartyBuffMode AutoGreaterBlessings;
     uint32 BlessingRefreshThresholdSeconds;
+    uint32 PostLoginBuffGraceSeconds;
     AutoPartyBuffMode AutoPartyBuffs;
     bool TellWhenMissingBuffReagents;
     uint32 MissingBuffReagentMessageCooldown;

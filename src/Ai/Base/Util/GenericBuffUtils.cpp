@@ -23,9 +23,9 @@ namespace ai::buff
         if (!player)
             return false;
 
-        constexpr uint32 POST_LOGIN_BUFF_GRACE_MS = 5 * IN_MILLISECONDS;
+        uint32 const graceMs = sPlayerbotAIConfig.PostLoginBuffGraceSeconds * IN_MILLISECONDS;
         return getMSTimeDiff(
-            player->GetInGameTime(), GameTime::GetGameTimeMS().count()) < POST_LOGIN_BUFF_GRACE_MS;
+            player->GetInGameTime(), GameTime::GetGameTimeMS().count()) < graceMs;
     }
 
     bool IsGroupEligibleForBuffMode(Group const* group, AutoPartyBuffMode mode)

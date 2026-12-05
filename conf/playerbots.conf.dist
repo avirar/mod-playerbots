@@ -515,6 +515,11 @@ Playerbots.AutoGreaterBlessings = 2
 # Default: 60
 Playerbots.BlessingRefreshThresholdSeconds = 60
 
+# Minutes a bot stays exempt from post-login buff evaluation: the blessing planner halts while
+# any group member is inside it, and party-buff evaluation defers for recent logins. 0 disables.
+# Default: 5
+Playerbots.PostLoginBuffGraceSeconds = 5
+
 # Enable bots to use group reagent buffs: Gift of the Wild, Arcane Brilliance,
 # Prayer of Fortitude, Prayer of Spirit, and Prayer of Shadow Protection.
 # 0 = disabled
