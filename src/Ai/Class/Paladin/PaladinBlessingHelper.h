@@ -31,6 +31,16 @@ namespace ai::blessing
         return player && player->getClass() == CLASS_PALADIN && GET_PLAYERBOT_AI(player) == nullptr;
     }
 
+    // The core erases a target from the hit list of an aura-scaling spell when level + 10 falls
+    // below the first rank's SpellLevel, and fails the cast outright (SPELL_FAILED_LOWLEVEL) when
+    // nothing survives; GetAuraRankForLevel returns null in exactly that case. Mirror the gate so
+    // the planner never targets a member that can never receive the rank (e.g. level 1 in a raid
+    // where a level 60 paladin can only cast greaters).
+    inline bool CanReceiveBlessingRank(Unit const* unit, SpellInfo const* spellInfo)
+    {
+        return unit && spellInfo && spellInfo->GetAuraRankForLevel(unit->GetLevel()) != nullptr;
+    }
+
     // Maps a blessing category to the AuraType that carries its primary stat effect.
     inline AuraType statAuraTypeFor(BaseBlessingCategory cat)
     {

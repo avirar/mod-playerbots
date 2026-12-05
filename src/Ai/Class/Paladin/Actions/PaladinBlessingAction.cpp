@@ -231,6 +231,20 @@ BaseBlessingCategory PaladinBlessingPlanner::PlanClass(
     bool const petsFollow = std::any_of(group.members.begin(), group.members.end(),
         [](Unit* unit) { return unit->IsPlayer(); });
 
+    // A member who can never receive any rank of a family (the core erases them from the hit
+    // list: level + 10 below the first rank's SpellLevel) must not want it, or the planner loops
+    // forever casting greaters on them.
+    auto canReceive = [&](Unit* member, BaseBlessingCategory category)
+    {
+        for (bool const greater : { false, true })
+        {
+            std::optional<uint32> const id = HighestKnownBlessingRank(_bot, category, greater);
+            if (id && ai::blessing::CanReceiveBlessingRank(member, sSpellMgr->GetSpellInfo(*id)))
+                return true;
+        }
+        return false;
+    };
+
     for (std::size_t k = 0; k < memberCount; ++k)
     {
         Unit* const member = group.members[k];
@@ -251,6 +265,8 @@ BaseBlessingCategory PaladinBlessingPlanner::PlanClass(
             if (HasHumanBlessing(member, category, _coverage))
                 continue;
             if (!botCanCast[category])
+                continue;
+            if (!canReceive(member, category))
                 continue;
             wantedSet[k][category] = true;
             if (addsDemand)
@@ -369,6 +385,8 @@ PendingBlessing PaladinBlessingPlanner::SelectGreater(
                     continue;
                 if (HasStrongerBlessing(member, cat, myStrength, _coverage))
                     continue;
+                if (!ai::blessing::CanReceiveBlessingRank(member, greaterInfo))
+                    continue;
                 if (OutrankedByOtherBuff(_bot, member, greaterInfo))
                     continue;
                 classNeedsGreater = true;
@@ -399,6 +417,10 @@ PendingBlessing PaladinBlessingPlanner::SelectSingle(
         if (!singleId)
             continue;
 
+        SpellInfo const* singleInfo = sSpellMgr->GetSpellInfo(*singleId);
+        if (!singleInfo)
+            continue;
+
         std::optional<uint32> greaterId;
         if (ai::blessing::IsEligibleGroupForAutoBlessings(_bot->GetGroup()))
             greaterId = HighestKnownBlessingRank(_bot, cat, true);
@@ -408,23 +430,32 @@ PendingBlessing PaladinBlessingPlanner::SelectSingle(
 
         for (auto const& [cls, classGroup] : groups)
         {
-            // With a reagent, only minority-spec exceptions need a single (the majority gets a
-            // greater); without one, every member.
+            // With a reagent, a member the class greater will cover needs no single; without one,
+            // every member.
             auto majorityIt = classMajority.find(cls);
-            bool const isException = (majorityIt == classMajority.end() || cat != majorityIt->second);
-            if (hasReagent && !isException)
-                continue;
+            bool const classGetsGreater = (majorityIt != classMajority.end() && majorityIt->second == cat);
 
             for (Unit* member : classGroup.members)
             {
                 auto intendedIt = _intended.find(member->GetGUID());
                 if (intendedIt == _intended.end() || intendedIt->second != cat)
                     continue;
+                // Members the core's aura-rank gate excludes from the greater (level + 10 below
+                // its first rank's SpellLevel, e.g. low levels against a 60's greater) still need
+                // the single, or they would receive nothing at all.
+                if (hasReagent && classGetsGreater && greaterId)
+                {
+                    SpellInfo const* greaterInfo = sSpellMgr->GetSpellInfo(*greaterId);
+                    if (greaterInfo && ai::blessing::CanReceiveBlessingRank(member, greaterInfo))
+                        continue;
+                }
                 if (IsCoveredByMe(_botAI, member, cat, _coverage))
                     continue;
                 if (HasHumanBlessing(member, cat, _coverage))
                     continue;
                 if (HasStrongerBlessing(member, cat, myStrength, _coverage))
+                    continue;
+                if (!ai::blessing::CanReceiveBlessingRank(member, singleInfo))
                     continue;
                 if (!CanBlessNow(member, *singleId))
                     continue;
