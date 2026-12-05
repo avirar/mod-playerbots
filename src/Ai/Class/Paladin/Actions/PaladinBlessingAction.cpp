@@ -385,6 +385,8 @@ PendingBlessing PaladinBlessingPlanner::SelectGreater(
                     continue;
                 if (HasStrongerBlessing(member, cat, myStrength, _coverage))
                     continue;
+                if (HasOtherPaladinBlessing(member, cat, _bot->GetGUID(), myStrength, _coverage))
+                    continue;
                 if (!ai::blessing::CanReceiveBlessingRank(member, greaterInfo))
                     continue;
                 if (OutrankedByOtherBuff(_bot, member, greaterInfo))
@@ -454,6 +456,8 @@ PendingBlessing PaladinBlessingPlanner::SelectSingle(
                 if (HasHumanBlessing(member, cat, _coverage))
                     continue;
                 if (HasStrongerBlessing(member, cat, myStrength, _coverage))
+                    continue;
+                if (HasOtherPaladinBlessing(member, cat, _bot->GetGUID(), myStrength, _coverage))
                     continue;
                 if (!ai::blessing::CanReceiveBlessingRank(member, singleInfo))
                     continue;

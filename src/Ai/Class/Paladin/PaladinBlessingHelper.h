@@ -229,6 +229,26 @@ namespace ai::blessing
         return false;
     }
 
+    // Does any OTHER paladin already provide `cat` to `member`? Human paladins always count (they
+    // yield the class); for bot paladins an aura at equal or greater strength counts too, because
+    // its provider keeps it up and recasting only ping-pongs refreshes or stacks a redundant
+    // weaker single on a greater. A strictly weaker aura from another paladin does not block an
+    // upgrade cast.
+    inline bool HasOtherPaladinBlessing(Unit* member, BaseBlessingCategory cat, ObjectGuid selfGuid,
+                                        int32 myStrength, CoverageMap const& coverage)
+    {
+        auto it = coverage.find(member->GetGUID());
+        if (it == coverage.end())
+            return false;
+
+        for (auto const& blessing : it->second)
+            if (blessing.category == cat && blessing.caster != selfGuid &&
+                (blessing.isHumanPaladinCaster || blessing.strength >= myStrength))
+                return true;
+
+        return false;
+    }
+
     inline bool HasStrongerBlessing(Unit* member, BaseBlessingCategory cat, int32 myStrength,
                                     CoverageMap const& coverage)
     {
