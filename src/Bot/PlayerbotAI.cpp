@@ -273,6 +273,14 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     if (!bot->Unit::IsFalling())
         bot->SetFallInformation(0, bot->GetPositionZ());
 
+    // An interrupted taxi (BG queue teleport, recall, forced dismount) can leave UNIT_STATE_IN_FLIGHT
+    // set with no flight movement generator behind it. The bit aliases UNIT_STATE_UNATTACKABLE, so
+    // stale it makes the bot unattackable, fails every spell target check against it (BAD_TARGETS),
+    // and blocks the mount action - whose isUseful skips in-flight bots, so it never runs to clean up.
+    if (bot->HasUnitState(UNIT_STATE_IN_FLIGHT) && bot->GetMotionMaster() &&
+        bot->GetMotionMaster()->GetCurrentMovementGeneratorType() != FLIGHT_MOTION_TYPE)
+        bot->ClearUnitState(UNIT_STATE_IN_FLIGHT);
+
     // Handle cheat options (set bot health and power if cheats are enabled)
     if (bot->IsAlive() &&
         (static_cast<uint32>(GetCheat()) > 0 || static_cast<uint32>(sPlayerbotAIConfig.BotCheatMask) > 0))
