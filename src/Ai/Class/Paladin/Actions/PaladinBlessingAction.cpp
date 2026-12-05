@@ -7,6 +7,7 @@
 #include "AiFactory.h"
 #include "AiObjectContext.h"
 #include "GenericBuffUtils.h"
+#include "MotionMaster.h"
 #include "PaladinBlessingHelper.h"
 #include "Pet.h"
 #include "PlayerbotAI.h"
@@ -298,7 +299,14 @@ bool PaladinBlessingPlanner::CanBlessNow(Unit* member, uint32 spellId) const
     SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
     if (!spellInfo || !_bot->IsWithinDistInMap(member, spellInfo->GetMaxRange(true)))
         return false;
-    return _botAI->CanCastSpell(spellId, member);
+    // No blessing allows mounted casting, so CheckCast rejects every member while the paladin
+    // rides a ground mount. CastBlessingAction dismounts before casting (blessings are instant),
+    // so evaluate castability as if dismounted; a genuine taxi rider keeps its mount.
+    bool const onFlightPath = _bot->HasUnitState(UNIT_STATE_IN_FLIGHT) && _bot->GetMotionMaster() &&
+                              _bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE;
+    bool const ignoreMounted = _bot->IsMounted() && !onFlightPath && !spellInfo->IsPassive() &&
+                               !spellInfo->HasAttribute(SPELL_ATTR0_ALLOW_WHILE_MOUNTED);
+    return _botAI->CanCastSpell(spellId, member, true, nullptr, nullptr, ignoreMounted);
 }
 
 namespace
@@ -459,6 +467,12 @@ bool CastBlessingAction::Execute(Event /*event*/)
     Unit* target = botAI->GetUnit(planned.target);
     if (!target)
         return false;
+
+    // CanBlessNow planned assuming this dismount: blessings fail CheckCast while mounted.
+    // Blessings are instant casts, so dismount and cast in the same tick; the mount action
+    // remounts once there is nothing else to do.
+    if (bot->IsMounted())
+        bot->Dismount();
 
     botAI->forceRebuff.NoteBuffWork();
 

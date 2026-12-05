@@ -3432,7 +3432,8 @@ bool PlayerbotAI::CanCastSpell(std::string const name, Unit* target, Item* itemT
     return CanCastSpell(aiObjectContext->GetValue<uint32>("spell id", name)->Get(), target, true, itemTarget);
 }
 
-bool PlayerbotAI::CanCastSpell(uint32 spellid, Unit* target, bool checkHasSpell, Item* itemTarget, Item* castItem)
+bool PlayerbotAI::CanCastSpell(uint32 spellid, Unit* target, bool checkHasSpell, Item* itemTarget, Item* castItem,
+                               bool ignoreCasterMounted)
 {
     if (!spellid)
     {
@@ -3547,7 +3548,12 @@ bool PlayerbotAI::CanCastSpell(uint32 spellid, Unit* target, bool checkHasSpell,
     // TRIGGERED_IGNORE_POWER_AND_REAGENT_COST flag for not calling CheckPower in check
     // which avoids buff charge to be ineffectively reduced (e.g. dk freezing fog for howling blast)
     /// @TODO: Fix all calls to ApplySpellMod
-    Spell* spell = new Spell(bot, spellInfo, TRIGGERED_IGNORE_POWER_AND_REAGENT_COST);
+    // ignoreCasterMounted evaluates the check as if the caster were dismounted, for callers that
+    // dismount before casting (the real cast still enforces the mount restriction).
+    TriggerCastFlags checkFlags = TRIGGERED_IGNORE_POWER_AND_REAGENT_COST;
+    if (ignoreCasterMounted)
+        checkFlags = static_cast<TriggerCastFlags>(checkFlags | TRIGGERED_IGNORE_CASTER_MOUNTED_OR_ON_VEHICLE);
+    Spell* spell = new Spell(bot, spellInfo, checkFlags);
 
     spell->m_targets.SetUnitTarget(target);
     spell->m_CastItem = castItem;
