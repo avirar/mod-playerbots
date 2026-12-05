@@ -11,6 +11,7 @@
 #include "PaladinBlessingPlan.h"
 #include "PaladinBlessingTypes.h"
 #include <cstddef>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -84,6 +85,11 @@ public:
 
 private:
     ai::blessing::PendingBlessing _pending;
+
+    // Targets chosen ahead of the tick that casts them. Planning scans the whole group, so
+    // chosen targets persist across ticks instead of re-planning every evaluation; the global
+    // cooldown makes a second same-tick cast fail, so one cast per tick stands.
+    std::deque<ai::blessing::PendingBlessing> _queued;
 };
 
 #endif

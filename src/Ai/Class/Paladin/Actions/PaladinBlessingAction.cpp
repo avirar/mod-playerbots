@@ -487,6 +487,21 @@ bool CastBlessingAction::isUseful()
     if (botAI->IsInVehicle() && !botAI->IsInVehicle(false, false, true))
         return false;
 
+    // Drain queued targets first: re-planning scans every group member, so prefer targets already
+    // chosen. Drop queued targets that died or left in the meantime.
+    while (!_queued.empty())
+    {
+        PendingBlessing const candidate = _queued.front();
+        Unit* unit = candidate.spellId ? botAI->GetUnit(candidate.target) : nullptr;
+        if (unit && unit->IsAlive())
+        {
+            _pending = candidate;
+            return true;
+        }
+
+        _queued.pop_front();
+    }
+
     _pending = PaladinBlessingPlanner(botAI).Plan();
     return _pending.spellId && GetTarget();
 }
@@ -512,6 +527,33 @@ bool CastBlessingAction::Execute(Event /*event*/)
     botAI->forceRebuff.NoteBuffWork();
 
     bool const cast = botAI->CastSpell(planned.spellId, target);
+
+    if (cast)
+    {
+        // This cast consumed the queue head; top the queue back up so following ticks keep
+        // casting chosen targets instead of re-planning the whole group each time.
+        if (!_queued.empty() && _queued.front().target == planned.target)
+            _queued.pop_front();
+
+        for (int i = 0; i < 3 && _queued.size() < 4; ++i)
+        {
+            PendingBlessing const more = PaladinBlessingPlanner(botAI).Plan();
+            if (!more.spellId)
+                break;
+
+            bool already = false;
+            for (PendingBlessing const& queued : _queued)
+                if (queued.target == more.target)
+                {
+                    already = true;
+                    break;
+                }
+            if (already)
+                break;
+
+            _queued.push_back(more);
+        }
+    }
 
     if (planned.notice == ReagentNoticeKind::Clear)
         ai::buff::ClearMissingBuffReagentNotice(botAI, BlessingSpellName(ToGreaterVariant(planned.category)));
