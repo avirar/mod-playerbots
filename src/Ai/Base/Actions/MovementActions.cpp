@@ -2825,6 +2825,7 @@ bool MoveAwayFromPlayerWithDebuffAction::isPossible()
 TravelPath MovementAction::ResolveMovePath(WorldPosition startPos, WorldPosition endPos, LastMovement& lastMove)
 {
     bool const crossMap = startPos.GetMapId() != endPos.GetMapId();
+    bool const logResolve = botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
 
     float const totalDistance = startPos.distance(endPos);
     float const maxDistChange = totalDistance * 0.1f;
@@ -2866,6 +2867,10 @@ TravelPath MovementAction::ResolveMovePath(WorldPosition startPos, WorldPosition
     bool const ignoring = bot->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING);
     if (ignoring)
         bot->ClearUnitState(UNIT_STATE_IGNORE_PATHFINDING);
+
+    if (logResolve)
+        LOG_INFO("playerbots", "[Resolve] {} crossMap={} dist={:.0f} cache={} needsLong={} noMesh={} usedGraph={}",
+                 bot->GetName(), crossMap, totalDistance, cacheUsable, needsLongPath, noMesh, usedGraph);
 
     if (usedGraph)
         out = sTravelNodeMap.GetFullPath(startPos, endPos, bot);
@@ -2923,6 +2928,10 @@ TravelPath MovementAction::ResolveMovePath(WorldPosition startPos, WorldPosition
         out.addPoint(endPos);
         resolveMethod = noMesh ? "beeline-nomesh" : "beeline";
     }
+
+    if (logResolve)
+        LOG_INFO("playerbots", "[Resolve] {} method={} points={} keepCache={} outEmpty={}", bot->GetName(),
+                 resolveMethod, out.size(), keepCache, out.empty());
 
     if (sPlayerbotAIConfig.HasLog("pathfind_result.csv"))
     {
@@ -3143,7 +3152,12 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
             TravelMgr::FlightMasterInfo const* fmInfo =
                 sTravelMgr.GetNearestFlightMasterInfo(bot);
             if (!fmInfo)
+            {
+                LOG_INFO("playerbots", "[Taxi] {} no flight master info at ({:.1f},{:.1f},{:.1f}) map {}",
+                         bot->GetName(), cur.point.GetPositionX(), cur.point.GetPositionY(), cur.point.GetPositionZ(),
+                         cur.point.GetMapId());
                 return false;
+            }
 
             // As in NewRpgTravelFlightAction, find the creature by its position and
             // template entry. Do not make a guid from the data. The map makes the
@@ -3151,7 +3165,12 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
             Creature* flightMaster =
                 bot->FindNearestCreature(fmInfo->templateEntry, 50.0f);
             if (!flightMaster || !flightMaster->IsAlive())
+            {
+                LOG_INFO("playerbots", "[Taxi] {} fmInfo entry {} at ({:.1f},{:.1f},{:.1f}) but npc not found/alive",
+                         bot->GetName(), fmInfo->templateEntry, fmInfo->pos.GetPositionX(),
+                         fmInfo->pos.GetPositionY(), fmInfo->pos.GetPositionZ());
                 return false;
+            }
 
             // The last approach goes to the live creature, not to the stored node
             // point. The stored coordinates can be at a spot that the bot cannot
@@ -3159,6 +3178,9 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
             // range (11y at the Booty Bay flight master).
             if (bot->GetDistance(flightMaster) > INTERACTION_DISTANCE || !bot->IsWithinLOSInMap(flightMaster))
             {
+                LOG_INFO("playerbots", "[Taxi] {} approaching npc {} dist={:.1f} los={}",
+                         bot->GetName(), flightMaster->GetName(), bot->GetDistance(flightMaster),
+                         bot->IsWithinLOSInMap(flightMaster));
                 return MoveTo(flightMaster->GetMapId(),
                               flightMaster->GetPositionX(),
                               flightMaster->GetPositionY(),
@@ -3184,11 +3206,19 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
                 arrival.point.GetPositionZ(), arrival.point.GetMapId(),
                 bot->GetTeamId());
             if (!fromTaxi || !toTaxi || fromTaxi == toTaxi)
+            {
+                LOG_INFO("playerbots", "[Taxi] {} bad taxi nodes from={} to={} cur=({:.1f},{:.1f}) arrival=({:.1f},{:.1f})",
+                         bot->GetName(), fromTaxi, toTaxi, cur.point.GetPositionX(), cur.point.GetPositionY(),
+                         arrival.point.GetPositionX(), arrival.point.GetPositionY());
                 return false;
+            }
 
             std::vector<uint32> route = sTravelNodeMap.FindTaxiPath(fromTaxi, toTaxi);
             if (route.empty())
+            {
+                LOG_INFO("playerbots", "[Taxi] {} no taxi graph route from {} to {}", bot->GetName(), fromTaxi, toTaxi);
                 return false;
+            }
 
             botAI->RemoveShapeshift();
             if (bot->IsMounted())
@@ -3209,6 +3239,10 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
 
             if (botAI->HasCheat(BotCheatMask::gold))
                 bot->SetMoney(botMoney);
+
+            LOG_INFO("playerbots", "[Taxi] {} npc={} from={} to={} route={} pts activated={} cheats={}",
+                     bot->GetName(), flightMaster->GetName(), fromTaxi, toTaxi, route.size(), activated,
+                     (uint32)botAI->GetCheat());
 
             if (!activated)
             {
@@ -3740,12 +3774,29 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     if (!endPos.IsValid())
         return false;
 
+    bool const logMove = botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
+    if (logMove)
+        LOG_INFO("playerbots", "[MoveTo2] {} dest=map{} ({:.0f},{:.0f},{:.0f}) mounted={} moving={} transport={}",
+                 bot->GetName(), endPos.GetMapId(), endPos.GetPositionX(), endPos.GetPositionY(),
+                 endPos.GetPositionZ(), bot->IsMounted(), bot->isMoving(), bot->GetTransport() ? 1 : 0);
+
     UpdateMovementState();
 
     if (Transport* ride = bot->GetTransport(); IsTravelRide(ride))
         return botAI->CanMove() && RideTransport(ride);
 
     if (!IsMovingAllowed())
+        return false;
+
+    // Mount before the route checks. The "already moving, cached tail near the destination"
+    // early return below skips the mount call at the bottom, and the timer-driven
+    // "check mount state" action (relevance 1) is outranked by a travel action (relevance 12).
+    // This call is direct, and StopForMountCast arms a COMBAT hold that the guard below
+    // respects, so the cast can finish without the walk re-dispatching over it.
+    if (!bot->IsMounted() && !bot->IsInCombat() && bot->IsOutdoors() && bot->IsAlive())
+        botAI->DoSpecificAction("check mount state", Event(), true);
+
+    if (IsWaitingForLastMove(MovementPriority::MOVEMENT_NORMAL))
         return false;
 
     // 5. Clear the ride record if the bot left its transport.
@@ -3788,13 +3839,40 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
          lastMove.lastPath.getFront().GetMapId() == botPos.GetMapId()) &&
         lastMove.lastPath.getBack().distance(endPos) <
             std::max(totalDistance * 0.1f, sPlayerbotAIConfig.TargetPosRecalcDistance))
+    {
+        if (logMove)
+            LOG_INFO("playerbots", "[MoveTo2] {} keep moving cached path tailDist={:.1f} total={:.1f}",
+                     bot->GetName(), lastMove.lastPath.getBack().distance(endPos), totalDistance);
         return true;
+    }
 
     // 8. Get the travel route.
     TravelPath path = ResolveMovePath(botPos, endPos, lastMove);
     lastMove.setPath(path);
     if (path.empty())
         return false;
+
+    if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
+    {
+        size_t flights = 0, transports = 0, portals = 0, triggers = 0;
+        for (PathNodePoint const& p : path.GetPathRef())
+        {
+            switch (p.type)
+            {
+                case PathNodeType::NODE_FLIGHTPATH: ++flights; break;
+                case PathNodeType::NODE_TRANSPORT: ++transports; break;
+                case PathNodeType::NODE_STATIC_PORTAL: ++portals; break;
+                case PathNodeType::NODE_AREA_TRIGGER: ++triggers; break;
+                default: break;
+            }
+        }
+        PathNodePoint const& head = path.GetPathRef().front();
+        PathNodePoint const& back = path.GetPathRef().back();
+        LOG_INFO("playerbots",
+                 "[TravelPath] {} points={} flights={} transports={} portals={} triggers={} head={} map{} back=map{}",
+                 bot->GetName(), path.size(), flights, transports, portals, triggers,
+                 static_cast<uint32>(head.type), head.point.GetMapId(), back.point.GetMapId());
+    }
 
     // 9. Trim the waypoints behind the bot.
     if (!bot->GetTransport())
@@ -3836,7 +3914,12 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     if (path.UpcomingSpecialMovement(bot, sPlayerbotAIConfig.ReactDistance, onTransport))
     {
         if (HandleSpecialMovement(path))
+        {
+            if (logMove)
+                LOG_INFO("playerbots", "[MoveTo2] {} special handled pathHead={} remaining={}", bot->GetName(),
+                         static_cast<uint32>(path[0].type), path.size());
             return true;
+        }
     }
 
     // 11. TRANSPORT LOGISTICS. Near a dock: if the ship is there, board it. If not, wait.
@@ -3860,53 +3943,77 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
         GameObjectTemplate const* boardTemplate = sObjectMgr->GetGameObjectTemplate(boardP->entry);
         bool const isLift = boardTemplate && boardTemplate->type == GAMEOBJECT_TYPE_TRANSPORT;
 
-        TransportStep step = TransportStep::NotReady;
-        if (isLift)
-            step = BoardLift(boardP->entry);
-        else
-        {
-            Transport* dockShip = GetTransportForPosTolerant(
-                bot->GetMap(), bot, bot->GetPhaseMask(), boardP->point.GetPositionX(), boardP->point.GetPositionY(),
-                std::max(boardP->point.GetPositionZ(), bot->GetPositionZ()));
-            if (dockShip && dockShip->GetEntry() == boardP->entry)
-                step = BoardTransport(dockShip);
-        }
-        if (step == TransportStep::Done)
-        {
-            lastMove.lastTransportEntry = boardP->entry;
-            botAI->SetNextCheckDelay(1000);
-            return true;
-        }
+        // Do not start the lift wait from far away. The normal path must bring the bot to
+        // the platform; starting early triggers the dry fallback and walks it back down the
+        // approach, then the travel action re-dispatches in a loop.
+        bool const atLift = !isLift ||
+            botPos.GetExactDist(boardP->point.GetPositionX(), boardP->point.GetPositionY(),
+                                boardP->point.GetPositionZ()) <= 5.0f;
 
-        if (step == TransportStep::Walking)
-            return true;
-
+        if (atLift)
         {
-            std::vector<PathNodePoint> dry;
-            for (PathNodePoint const& p : path.GetPathRef())
+            TransportStep step = TransportStep::NotReady;
+            if (isLift)
+                step = BoardLift(boardP->entry);
+            else
             {
-                if (p.type == PathNodeType::NODE_TRANSPORT &&
-                    (isLift || (!dry.empty() && dry.back().type == PathNodeType::NODE_TRANSPORT)))
-                    break;
+                Transport* dockShip = GetTransportForPosTolerant(
+                    bot->GetMap(), bot, bot->GetPhaseMask(), boardP->point.GetPositionX(),
+                    boardP->point.GetPositionY(),
+                    std::max(boardP->point.GetPositionZ(), bot->GetPositionZ()));
+                if (dockShip && dockShip->GetEntry() == boardP->entry)
+                    step = BoardTransport(dockShip);
+            }
+            if (logMove)
+                LOG_INFO("playerbots", "[MoveTo2] {} transport board entry={} lift={} step={}", bot->GetName(),
+                         boardP->entry, isLift ? 1 : 0, static_cast<uint32>(step));
 
-                WorldPosition wp = p.point;
-                if (wp.isInWater())
-                    break;
-                dry.push_back(p);
+            if (step == TransportStep::Done)
+            {
+                lastMove.lastTransportEntry = boardP->entry;
+                botAI->SetNextCheckDelay(1000);
+                return true;
             }
 
-            bool const atDryEnd = dry.empty() ||
-                bot->GetExactDist(dry.back().point.GetPositionX(),
-                                  dry.back().point.GetPositionY(),
-                                  dry.back().point.GetPositionZ()) < 5.0f;
-            if (atDryEnd)
+            if (step == TransportStep::Walking)
+                return true;
+
+            if (step == TransportStep::NotReady && isLift)
             {
-                // The bot has no more dry path. Stand and wait for the ship.
+                // The platform is at the other floor. Hold the boarding point; the lift
+                // dwells for about five seconds at each floor before it moves.
                 bot->StopMoving();
                 botAI->SetNextCheckDelay(1000);
                 return true;
             }
-            path = TravelPath(dry);
+
+            {
+                std::vector<PathNodePoint> dry;
+                for (PathNodePoint const& p : path.GetPathRef())
+                {
+                    if (p.type == PathNodeType::NODE_TRANSPORT &&
+                        (isLift || (!dry.empty() && dry.back().type == PathNodeType::NODE_TRANSPORT)))
+                        break;
+
+                    WorldPosition wp = p.point;
+                    if (wp.isInWater())
+                        break;
+                    dry.push_back(p);
+                }
+
+                bool const atDryEnd = dry.empty() ||
+                    bot->GetExactDist(dry.back().point.GetPositionX(),
+                                      dry.back().point.GetPositionY(),
+                                      dry.back().point.GetPositionZ()) < 5.0f;
+                if (atDryEnd)
+                {
+                    // The bot has no more dry path. Stand and wait for the ship.
+                    bot->StopMoving();
+                    botAI->SetNextCheckDelay(1000);
+                    return true;
+                }
+                path = TravelPath(dry);
+            }
         }
     }
 
@@ -3915,7 +4022,11 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     // Combat callers give ignoreEnemyTargets=true, so the chase does not stop at an enemy on the
     // path. A short move (ReactDistance or less) also ignores enemies.
     bool const localMove = totalDistance <= sPlayerbotAIConfig.ReactDistance;
+    size_t const clipBefore = path.size();
     path.ClipPath(botAI, bot, ignoreEnemyTargets || localMove);
+    if (logMove)
+        LOG_INFO("playerbots", "[MoveTo2] {} clip {} -> {} localMove={} ignoreEnemies={}", bot->GetName(),
+                 clipBefore, path.size(), localMove, ignoreEnemyTargets);
 
     // If the destination is not underwater, move the underwater waypoints to the water
     // surface. Thus the bot swims on the surface and does not dive.
@@ -3938,9 +4049,9 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
         botAI->TellMasterNoFacing(tlog);
     }
 
-    if (!bot->IsMounted() && !bot->IsInCombat() &&
-        bot->IsOutdoors() && bot->IsAlive())
-        botAI->DoSpecificAction("check mount state", Event(), true);
+    if (logMove)
+        LOG_INFO("playerbots", "[MoveTo2] {} dispatch points={} head={} back=map{}", bot->GetName(), path.size(),
+                 static_cast<uint32>(path[0].type), path.getBack().GetMapId());
 
     bool const dispatched =
         DispatchMovement(path, endPos, "walk", priority, lessDelay, react);

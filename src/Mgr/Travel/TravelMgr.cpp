@@ -819,14 +819,11 @@ std::vector<WorldPosition> WorldPosition::getPathFromPath(std::vector<WorldPosit
         return fullPath;
 
     PathGenerator path(pathUnit);
-    // A bot gets its runtime filter from CreateFilter. The temporary creature that makes the travel
-    // node links has no such filter, and would walk on lava and steep ground. The stored paths go to
-    // the spline without changes. Thus the creature gets the bot filter, and steep ground is excluded.
-    if (!bot)
-    {
-        path.SetExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
-        path.SetNavTerrainCost(NAV_WATER, 5.0f);
-    }
+    // Travel probes always use the strict bot filter, even when a real player character is driven
+    // by the bot AI. The player filter includes NAV_GROUND_STEEP, so the direct probe would climb
+    // the cliff next to a lift instead of taking the generated walk or lift route.
+    path.SetExcludeFlags(NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
+    path.SetNavTerrainCost(NAV_WATER, 5.0f);
 
     // Limit the pathfinding attempts
     probe.stop = PathProbeStop::MaxSteps;

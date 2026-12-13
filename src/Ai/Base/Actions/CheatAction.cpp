@@ -32,6 +32,7 @@ bool CheatAction::Execute(Event event)
     }
 
     botAI->SetCheat(BotCheatMask(cheatMask));
+    LOG_INFO("playerbots", "[Cheat] {} mask={} param='{}'", botAI->GetBot()->GetName(), cheatMask, param);
 
     return true;
 }

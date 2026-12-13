@@ -12,6 +12,7 @@
 #include "BattlegroundWS.h"
 #include "DBCStores.h"
 #include "Event.h"
+#include "LastMovementValue.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotAIConfig.h"
 #include "PlayerbotSpellRepository.h"
@@ -256,9 +257,42 @@ bool CheckMountStateAction::Mount()
 
     std::vector<Item*> items = AI_VALUE2(std::vector<Item*>, "inventory items", "mount");
     if (!items.empty())
+    {
+        if (StopForMountCast(0))
+            return true;
         return UseItemAuto(*items.begin());
+    }
 
     return false;
+}
+
+bool CheckMountStateAction::StopForMountCast(uint32 spellId) const
+{
+    // A cast-time mount is refused while the bot is moving, and StopMoving() is
+    // asynchronous, so a cast in the same tick fails. Stop and arm a NORMAL hold:
+    // it blocks the travel action (NORMAL) but lets a COMBAT move override it, so
+    // an enemy engaging mid-mount still wins. The hold lasts for the cast time of
+    // the selected spell plus a latency margin, rather than a fixed 3s.
+    SpellInfo const* spellInfo = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+    int32 castTime = spellInfo ? spellInfo->CalcCastTime() : 3000;
+
+    // Instant shapeshifts (Travel Form) can be cast while moving; do not stop.
+    if (spellInfo && castTime == 0)
+        return false;
+
+    uint32 const holdMs = static_cast<uint32>(std::clamp(castTime, 1000, 5000)) + 500;
+    AI_VALUE(LastMovement&, "last movement").SetHold(holdMs, MovementPriority::MOVEMENT_NORMAL);
+
+    if (!bot->isMoving())
+        return false;
+
+    bot->StopMoving();
+    botAI->SetNextCheckDelay(sPlayerbotAIConfig.ReactDelay);
+
+    if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
+        LOG_INFO("playerbots", "[Mount] {} stopped to land the mount cast ({}ms)", bot->GetName(), holdMs);
+
+    return true;
 }
 
 void CheckMountStateAction::Dismount()
@@ -324,7 +358,10 @@ bool CheckMountStateAction::TryForms(Player* master, int32 masterMountType, int3
     if (botAI->CanCastSpell(SPELL_TRAVEL_FORM, bot, true) &&
         masterInShapeshiftForm == FORM_TRAVEL && botInShapeshiftForm != FORM_TRAVEL)
     {
-        botAI->CastSpell(SPELL_TRAVEL_FORM, bot);
+        if (StopForMountCast(SPELL_TRAVEL_FORM))
+            return true;
+        if (!botAI->CastSpell(SPELL_TRAVEL_FORM, bot))
+            return false;
         return true;
     }
 
@@ -333,7 +370,10 @@ bool CheckMountStateAction::TryForms(Player* master, int32 masterMountType, int3
         ((masterInShapeshiftForm == FORM_FLIGHT && botInShapeshiftForm != FORM_FLIGHT) ||
         (masterMountType == 1 && masterSpeed == 149)))
     {
-        botAI->CastSpell(SPELL_FLIGHT_FORM, bot);
+        if (StopForMountCast(SPELL_FLIGHT_FORM))
+            return true;
+        if (!botAI->CastSpell(SPELL_FLIGHT_FORM, bot))
+            return false;
 
         // Compensate speedbuff
         bot->SetSpeed(MOVE_RUN, 2.5, true);
@@ -345,7 +385,10 @@ bool CheckMountStateAction::TryForms(Player* master, int32 masterMountType, int3
         ((masterInShapeshiftForm == FORM_FLIGHT_EPIC && botInShapeshiftForm != FORM_FLIGHT_EPIC) ||
         (masterMountType == 1 && masterSpeed >= 279)))
     {
-        botAI->CastSpell(SPELL_SWIFT_FLIGHT_FORM, bot);
+        if (StopForMountCast(SPELL_SWIFT_FLIGHT_FORM))
+            return true;
+        if (!botAI->CastSpell(SPELL_SWIFT_FLIGHT_FORM, bot))
+            return false;
 
         // Compensate speedbuff
         bot->SetSpeed(MOVE_RUN, 3.8, true);
@@ -420,15 +463,19 @@ bool CheckMountStateAction::TryPreferredMount(Player* master) const
         return false;
     }
 
-    // Required here as otherwise bots won't mount in BG's due to them constant moving
-    if (bot->isMoving())
-        bot->StopMoving();
+    // Required here as otherwise bots won't mount while constant moving; stop and
+    // hold still so the next pass lands the cast.
+    if (StopForMountCast(chosenMountId))
+        return true;
 
     // Check if spell can be cast - for now allow all, even if the bot does not have the actual mount
     //if (botAI->CanCastSpell(mountId, botAI->GetBot()))
     //{
-    botAI->CastSpell(chosenMountId, botAI->GetBot());
-    return true;
+    bool const cast = botAI->CastSpell(chosenMountId, botAI->GetBot());
+    if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
+        LOG_INFO("playerbots", "[Mount] {} preferred spell={} moving={} cast={} mounted={}",
+                 bot->GetName(), chosenMountId, bot->isMoving(), cast, bot->IsMounted());
+    return cast;
     //}
 
     LOG_DEBUG("playerbots", "Preferred mount failed! | Bot Guid: {}", botGUID);
@@ -448,16 +495,19 @@ bool CheckMountStateAction::TryRandomMountFiltered(std::map<int32, std::vector<u
         auto const& ids = it->second;
         if (!ids.empty())
         {
-            // Required here as otherwise bots won't mount in BGs due to them constant moving
-            if (bot->isMoving())
-                bot->StopMoving();
-
             uint32 index = urand(0, ids.size() - 1);
+
+            if (StopForMountCast(ids[index]))
+                return true;
 
             if (botAI->CanCastSpell(ids[index], bot))
             {
-                botAI->CastSpell(ids[index], bot);
-                return true;
+                bool const cast = botAI->CastSpell(ids[index], bot);
+                if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
+                    LOG_INFO("playerbots", "[Mount] {} random spell={} speed={} moving={} cast={} mounted={}",
+                             bot->GetName(), ids[index], it->first, bot->isMoving(), cast, bot->IsMounted());
+                if (cast)
+                    return true;
             }
         }
     }

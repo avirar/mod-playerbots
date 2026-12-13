@@ -89,6 +89,24 @@ bool LootAction::Execute(Event /*event*/)
     if (lootObject.IsEmpty() || !AI_VALUE(LootObjectStack*, "available loot")->CanAttemptLoot(lootObject.guid))
         return false;
 
+    // A target can be nearest but not lootable from the bot's current Z (a herb/corpse
+    // on a ledge). Re-selecting it every tick makes the bot bounce between the loot
+    // approach and the travel action as the Z difference crosses the 3y threshold.
+    // Defer it for the normal retry window instead; travel continues and a reachable
+    // target can still be selected.
+    if (!lootObject.IsLootPossible(bot))
+    {
+        if (botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
+        {
+            WorldObject* lootObj = lootObject.GetWorldObject(bot);
+            float const zDiff = lootObj ? std::fabs(lootObj->GetPositionZ() - bot->GetPositionZ()) : -1.0f;
+            LOG_INFO("playerbots", "[Loot] {} defer guid={} zDiff={:.1f}", bot->GetName(),
+                     lootObject.guid.ToString(), zDiff);
+        }
+        AI_VALUE(LootObjectStack*, "available loot")->DeferLoot(lootObject.guid);
+        return false;
+    }
+
     LootObject prevLoot = AI_VALUE(LootObject, "loot target");
     if (!prevLoot.IsEmpty() && prevLoot.guid != lootObject.guid)
     {

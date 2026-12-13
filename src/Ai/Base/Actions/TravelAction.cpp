@@ -21,6 +21,14 @@ void GoTravel::Start(PlayerbotAI* botAI, WorldPosition const& destination, std::
     info.name = name;
     info.active = true;
 
+    // A new trip must not inherit the RPG stuck counters. The destination can be the
+    // same as the previous one, so MoveFarTo would not clear them, and a stale timer
+    // would teleport the bot on the first tick.
+    botAI->rpgInfo.SetMoveFarTo(destination);
+
+    LOG_INFO("playerbots", "[GoTravel] {} start '{}' map{} ({:.0f},{:.0f},{:.0f})", botAI->GetBot()->GetName(),
+             name, destination.GetMapId(), destination.GetPositionX(), destination.GetPositionY(),
+             destination.GetPositionZ());
     botAI->ChangeStrategy("-follow,+travel", BOT_STATE_NON_COMBAT);
 }
 
@@ -29,6 +37,8 @@ void GoTravel::End(PlayerbotAI* botAI, bool restoreFollow)
     GoTravelInfo& info = botAI->GetAiObjectContext()->GetValue<GoTravelInfo&>("go travel")->Get();
     bool const addFollow = restoreFollow && info.active && info.restoreFollow;
 
+    LOG_INFO("playerbots", "[GoTravel] {} end restoreFollow={} wasActive={}", botAI->GetBot()->GetName(),
+             addFollow, info.active);
     info = GoTravelInfo();
 
     botAI->ChangeStrategy(addFollow ? "-travel,+follow" : "-travel", BOT_STATE_NON_COMBAT);
@@ -48,7 +58,18 @@ bool MoveToGoTravelDestinationAction::Execute(Event /*event*/)
     return true;
 }
 
-bool MoveToGoTravelDestinationAction::isUseful() { return AI_VALUE(GoTravelInfo&, "go travel").active; }
+bool MoveToGoTravelDestinationAction::isUseful()
+{
+    if (!AI_VALUE(GoTravelInfo&, "go travel").active)
+        return false;
+
+    // Relevance 3.5 lets the loot chain (6-8) win, but the travel action is
+    // still useful and re-dispatches between "move to loot" passes - the bot
+    // then oscillates between the trip and the corpse. Do not offer the travel
+    // action at all while a loot target is available: the loot chain owns the
+    // movement until the stack is empty, then travel resumes.
+    return !AI_VALUE(bool, "has available loot") && !AI_VALUE(bool, "can loot");
+}
 
 bool EndGoTravelAction::Execute(Event /*event*/)
 {

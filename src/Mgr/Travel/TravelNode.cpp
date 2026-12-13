@@ -68,7 +68,46 @@ namespace
         {183788, -254.7f, -51.9f, 0.24f},
     }};
 
-    constexpr std::array<uint32, 2> LIFT_DECORATIONS = {186452, 190119};
+    // Doors, gates and pulleys move in sync with a lift but are not lifts. Exclude them
+    // from the travel graph, otherwise the bot tries to board a door as a transport.
+    constexpr std::array<uint32, 11> LIFT_DECORATIONS = {
+        186452, 190119,                                      // Vault of Archavon gate/pulley
+        186758, 186759, 186760,                               // Howling Fjord elevator gates
+        20650, 20651, 20653, 20654, 20656, 20657              // Undercity elevator doors
+    };
+
+    // A travel walk probe must stay near the vertical band of its two ends. A path that
+    // drops into the void, jumps to another floor, or climbs a near-vertical cliff is not
+    // a walk; using it makes the bot glide through terrain or fall off the map.
+    bool IsUnsafeTravelPath(std::vector<WorldPosition> const& path, float fromZ, float toZ, bool allowSteepEnd = false)
+    {
+        if (path.size() < 2)
+            return false;
+
+        float const minZ = std::min(fromZ, toZ) - 30.0f;
+        float const maxZ = std::max(fromZ, toZ) + 30.0f;
+        for (size_t i = 0; i < path.size(); ++i)
+        {
+            float const z = path[i].GetPositionZ();
+            if (z < minZ || z > maxZ)
+                return true;
+
+            if (i == 0)
+                continue;
+
+            float const dz = std::fabs(z - path[i - 1].GetPositionZ());
+            float const dx = path[i - 1].GetExactDist2d(path[i].GetPositionX(), path[i].GetPositionY());
+            if (dx < 0.5f)
+            {
+                if (dz > 10.0f)
+                    return true;
+            }
+            else if (!allowSteepEnd && dz / dx > 0.9f)
+                return true;
+        }
+
+        return false;
+    }
 }
 
 // Prints all path properties as a comma-separated string (in the same order as the constructor arguments).
@@ -201,13 +240,25 @@ float TravelNodePath::getCost(Player* bot, uint32 cGold)
 
         if (getPathType() == TravelNodePathType::flightPath && pathObject)
         {
+            PlayerbotAI* costAI = GET_PLAYERBOT_AI(bot);
+            bool const logCost = costAI && costAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
+
             if (!bot->IsAlive())
                 return -1.0f;
 
             TaxiPathEntry const* taxiPath = sTaxiPathStore.LookupEntry(pathObject);
 
             if (!taxiPath)
+            {
+                if (logCost)
+                    LOG_INFO("playerbots", "[TaxiCost] {} object={} missing TaxiPathEntry", bot->GetName(), pathObject);
                 return -1.0f;
+            }
+
+            if (logCost)
+                LOG_INFO("playerbots", "[TaxiCost] {} object={} from={} to={} price={} gold={} cheat={} knowsTo={}",
+                         bot->GetName(), pathObject, taxiPath->from, taxiPath->to, taxiPath->price, cGold,
+                         bot->isTaxiCheater(), bot->m_taxi.IsTaximaskNodeKnown(taxiPath->to));
 
             if (taxiPath->price > cGold)
                 return -1.0f;
@@ -220,7 +271,13 @@ float TravelNodePath::getCost(Player* bot, uint32 cGold)
             if (!startTaxiNode || !endTaxiNode ||
                 !startTaxiNode->MountCreatureID[bot->GetTeamId() == TEAM_ALLIANCE ? 1 : 0] ||
                 !endTaxiNode->MountCreatureID[bot->GetTeamId() == TEAM_ALLIANCE ? 1 : 0])
+            {
+                if (logCost)
+                    LOG_INFO("playerbots", "[TaxiCost] {} object={} mount missing start={} end={}", bot->GetName(),
+                             pathObject, startTaxiNode ? startTaxiNode->MountCreatureID[bot->GetTeamId() == TEAM_ALLIANCE ? 1 : 0] : 0,
+                             endTaxiNode ? endTaxiNode->MountCreatureID[bot->GetTeamId() == TEAM_ALLIANCE ? 1 : 0] : 0);
                 return -1.0f;
+            }
         }
 
         speed = bot->GetSpeed(MOVE_RUN);
@@ -1213,6 +1270,11 @@ bool TravelPath::UpcomingSpecialMovement(Player* bot, float maxDist, bool onTran
                                          startPos.GetPositionZ() + 2.0f, startP->point.GetPositionX(),
                                          startP->point.GetPositionY(), startP->point.GetPositionZ() + 2.0f,
                                          PHASEMASK_NORMAL, LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing);
+        PlayerbotAI* specialAI = GET_PLAYERBOT_AI(bot);
+        if (specialAI && specialAI->HasStrategy("debug", BOT_STATE_NON_COMBAT))
+            LOG_INFO("playerbots", "[Special] {} flight head entry={} dist={:.1f} sight={} handoffDist={} cut={}",
+                     bot->GetName(), startP->entry, fmDist, inSight, FLIGHT_MASTER_HANDOFF_DISTANCE,
+                     fmDist < FLIGHT_MASTER_HANDOFF_DISTANCE && inSight);
         if (fmDist < FLIGHT_MASTER_HANDOFF_DISTANCE && inSight)
         {
             cutTo(*startP, false);
@@ -1474,11 +1536,27 @@ TravelPath TravelNodeRoute::BuildPath(std::vector<WorldPosition> pathToStart, st
             }
             else if (nodePath->getPathType() == TravelNodePathType::transport)
             {
-                // Add the full waypoint route of the transport, not only the board and exit
-                // points. The intermediate points have the NODE_TRANSPORT type. Thus the
-                // executor sees the transport waypoints as one block (board at the first,
-                // disembark at the last).
-                travelPath.addPath(nodePath->GetPath(), PathNodeType::NODE_TRANSPORT, nodePath->getPathObject());
+                // Static lifts are stored without waypoints; only the two node positions
+                // exist. Add them so the executor sees the boarding point and waits for
+                // the platform instead of walking straight up to the exit node.
+                if (nodePath->GetPath().empty())
+                {
+                    if (nodePath->getPathObject())
+                    {
+                        travelPath.addPoint(*prevNode->getPosition(), PathNodeType::NODE_TRANSPORT,
+                                            nodePath->getPathObject());
+                        travelPath.addPoint(*node->getPosition(), PathNodeType::NODE_TRANSPORT,
+                                            nodePath->getPathObject());
+                    }
+                }
+                else
+                {
+                    // Add the full waypoint route of the transport, not only the board and exit
+                    // points. The intermediate points have the NODE_TRANSPORT type. Thus the
+                    // executor sees the transport waypoints as one block (board at the first,
+                    // disembark at the last).
+                    travelPath.addPath(nodePath->GetPath(), PathNodeType::NODE_TRANSPORT, nodePath->getPathObject());
+                }
             }
             else if (nodePath->getPathType() == TravelNodePathType::flightPath)
             {
@@ -1670,6 +1748,14 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
     Player* bot, uint32 searchBudget, int64 presetGold, bool* budgetExhausted)
 {
     float botSpeed = bot ? bot->GetSpeed(MOVE_RUN) : 7.0f;
+    PlayerbotAI* routeAI = bot ? GET_PLAYERBOT_AI(bot) : nullptr;
+    bool const logRoute = routeAI && routeAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
+
+    if (logRoute)
+        LOG_INFO("playerbots", "[Route] {} A* {} ({},map {}) -> {} ({},map {}) budget={} gold={}",
+                 bot->GetName(), start->getName(), start->getPosition()->GetPositionX(),
+                 start->getPosition()->GetMapId(), goal->getName(), goal->getPosition()->GetPositionX(),
+                 goal->getPosition()->GetMapId(), searchBudget, presetGold);
 
     if (start == goal)
         return TravelNodeRoute();
@@ -1735,6 +1821,14 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
             }
 
             reverse(path.begin(), path.end());
+            if (logRoute)
+            {
+                std::ostringstream names;
+                for (TravelNode* n : path)
+                    names << (names.tellp() ? " -> " : "") << n->getName();
+                LOG_INFO("playerbots", "[Route] {} expansions={} nodes={} path={}", bot->GetName(), expansions,
+                         path.size(), names.str());
+            }
             return TravelNodeRoute(path);
         }
 
@@ -1753,7 +1847,19 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
         for (auto const& link : *currentNode->dataNode->getLinks())  // for each successor n' of n
         {
             TravelNode* linkNode = link.first;
-            float linkCost = link.second->getCost(bot, currentNode->currentGold);
+            TravelNodePath* linkPath = link.second;
+
+            // A transport edge with no boarding entry and a large vertical offset is a
+            // generated shortcut (for example a tower base linked to a zeppelin's hover
+            // node), not a ride. Walking it makes the bot glide through the air.
+            if (linkPath->getPathType() == TravelNodePathType::transport &&
+                (IsLiftDecoration(linkPath->getPathObject()) ||
+                 (!linkPath->getPathObject() &&
+                  std::fabs(currentNode->dataNode->getPosition()->GetPositionZ() -
+                            linkNode->getPosition()->GetPositionZ()) > 20.0f)))
+                continue;
+
+            float linkCost = linkPath->getCost(bot, currentNode->currentGold);
 
             if (linkCost <= 0)
                 continue;
@@ -1772,7 +1878,10 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
             childNode->heuristic = h;
             childNode->parent = currentNode;
 
-            if (bot && !bot->isTaxiCheater())
+            // Propagate the budget for every bot. The taxi cheat bypasses the taxi-mask
+            // check in getCost(), not the gold accounting; skipping this left child nodes
+            // at gold=0 and rejected every flight after the start node.
+            if (bot)
                 childNode->currentGold = currentNode->currentGold - link.second->getPrice();
 
             childNode->closed = false;
@@ -1928,8 +2037,12 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
     {
         beginPath = destination.getPathFromPath({botPos}, bot,
                                                 sPlayerbotAIConfig.TravelNodeProbeSteps);
-        if (destination.isPathTo(beginPath, sPlayerbotAIConfig.SpellDistance))
+        if (destination.isPathTo(beginPath, sPlayerbotAIConfig.SpellDistance) &&
+            !IsUnsafeTravelPath(beginPath, botPos.GetPositionZ(), destination.GetPositionZ()))
             return TravelPath(beginPath);
+
+        // Do not reuse a cliff or void path as the start probe below.
+        beginPath.clear();
     }
 
     std::shared_lock<std::shared_timed_mutex> guard(m_nMapMtx, std::try_to_lock);
@@ -1937,6 +2050,14 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
         return path;
 
     Player* const player = bot ? bot->ToPlayer() : nullptr;
+    PlayerbotAI* fullAI = player ? GET_PLAYERBOT_AI(player) : nullptr;
+    bool const logFull = fullAI && fullAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
+
+    if (logFull)
+        LOG_INFO("playerbots", "[FullPath] {} start=map{} ({:.0f},{:.0f},{:.0f}) dest=map{} ({:.0f},{:.0f},{:.0f})",
+                 player->GetName(), botPos.GetMapId(), botPos.GetPositionX(), botPos.GetPositionY(),
+                 botPos.GetPositionZ(), destination.GetMapId(), destination.GetPositionX(),
+                 destination.GetPositionY(), destination.GetPositionZ());
 
     // If the bot is on a transport, use the first valid route immediately. Do not check the
     // ground, because the transport controls the position.
@@ -1949,9 +2070,13 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
     constexpr uint32 K = 5;
     auto pickKNearest = [&](WorldPosition pos) -> std::vector<TravelNode*>
     {
+        // A node on another floor is not a start or end candidate. Without this, a bot on
+        // the ground can pick a mesa-top node as its start and walk up the cliff.
+        constexpr float MAX_CANDIDATE_Z = 80.0f;
         std::vector<TravelNode*> candidates;
         for (TravelNode* n : _nodes)
-            if (n && n->getPosition()->GetMapId() == pos.GetMapId())
+            if (n && n->getPosition()->GetMapId() == pos.GetMapId() &&
+                std::fabs(n->getPosition()->GetPositionZ() - pos.GetPositionZ()) <= MAX_CANDIDATE_Z)
                 candidates.push_back(n);
         if (candidates.empty())
             return {};
@@ -1965,6 +2090,17 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
 
     std::vector<TravelNode*> startCandidates = pickKNearest(botPos);
     std::vector<TravelNode*> endCandidates = pickKNearest(destination);
+
+    if (logFull)
+    {
+        std::ostringstream starts, ends;
+        for (TravelNode* n : startCandidates)
+            starts << (starts.tellp() ? ", " : "") << n->getName();
+        for (TravelNode* n : endCandidates)
+            ends << (ends.tellp() ? ", " : "") << n->getName();
+        LOG_INFO("playerbots", "[FullPath] {} start candidates=[{}] end candidates=[{}]", player->GetName(),
+                 starts.str(), ends.str());
+    }
 
     if (startCandidates.empty() || endCandidates.empty())
     {
@@ -2013,7 +2149,8 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
             endPathOk = true;
         }
 
-        if (!endPathOk)
+        if (!endPathOk ||
+            IsUnsafeTravelPath(endProbe, endNodePos.GetPositionZ(), destination.GetPositionZ(), e->isTransport()))
         {
             ++rejectedEnd;
             badEndNodes.push_back(e);
@@ -2060,11 +2197,21 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
             // Check that the bot can walk to the start node. When possible, use the waypoints
             // of the earlier probe again, and do not run mmap again.
             float const maxStartDistance = s->isTransport() ? 20.0f : INTERACTION_DISTANCE;
-            std::vector<WorldPosition> pathToStart = beginPath;
-            bool startPathOk = !pathToStart.empty() &&
-                startNodePos.cropPathTo(pathToStart, maxStartDistance);
 
-            if (!startPathOk && bot && botPos.GetMapId() == startNodePos.GetMapId())
+            // A lift platform is not on the mmap. Re-pathing from the platform therefore
+            // returns a path down to the terrain, and the travel action walks the bot off
+            // the edge again. If the bot is already at the start node, start the route there.
+            bool const atStartNode =
+                botPos.GetExactDist2d(startNodePos.GetPositionX(), startNodePos.GetPositionY()) <=
+                    maxStartDistance &&
+                std::fabs(botPos.GetPositionZ() - startNodePos.GetPositionZ()) <= 5.0f;
+            std::vector<WorldPosition> pathToStart = beginPath;
+            bool startPathOk = atStartNode ||
+                (!pathToStart.empty() && startNodePos.cropPathTo(pathToStart, maxStartDistance));
+            if (atStartNode)
+                pathToStart.clear();
+
+            if (!startPathOk && !atStartNode && bot && botPos.GetMapId() == startNodePos.GetMapId())
             {
                 pathToStart = botPos.getPathTo(startNodePos, bot);
                 // 25y vertical tolerance: in areas with many levels, the node can be some
@@ -2072,7 +2219,8 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
                 startPathOk = startNodePos.isPathTo(pathToStart, maxStartDistance, 25.0f);
             }
 
-            if (!startPathOk)
+            if (!startPathOk ||
+                IsUnsafeTravelPath(pathToStart, botPos.GetPositionZ(), startNodePos.GetPositionZ(), s->isTransport()))
             {
                 ++unreachableStart;
                 badStartNodes.push_back(s);
@@ -2082,6 +2230,14 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
             // The two ends are valid. Build and return the path, and keep pathToStart to use it again.
             beginPath = pathToStart;
             path = route.BuildPath(pathToStart, finalLeg, bot);
+            if (logFull)
+            {
+                std::ostringstream nodes;
+                for (TravelNode* n : route.getNodes())
+                    nodes << (nodes.tellp() ? " -> " : "") << n->getName();
+                LOG_INFO("playerbots", "[FullPath] {} chosen start={} end={} route={} pts={}", player->GetName(),
+                         s->getName(), e->getName(), nodes.str(), path.size());
+            }
             return path;
         }
     }
@@ -2100,7 +2256,8 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
     {
         std::vector<WorldPosition> direct =
             destination.getPathFromPath({botPos}, bot, sPlayerbotAIConfig.TravelNodeProbeSteps);
-        if (destination.isPathTo(direct, sPlayerbotAIConfig.SpellDistance))
+        if (destination.isPathTo(direct, sPlayerbotAIConfig.SpellDistance) &&
+            !IsUnsafeTravelPath(direct, botPos.GetPositionZ(), destination.GetPositionZ()))
             return TravelPath(direct);
 
         // A partial probe also helps. The bot makes a new plan while it advances. Thus the

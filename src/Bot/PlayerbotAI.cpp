@@ -154,7 +154,11 @@ PlayerbotAI::PlayerbotAI(Player* bot)
       security(bot)  // reorder args - whipowill
 {
     if (!bot->isTaxiCheater() && HasCheat((BotCheatMask::taxi)))
+    {
         bot->SetTaxiCheater(true);
+        LOG_INFO("playerbots", "[Cheat] {} core taxi cheater enabled (module mask={})", bot->GetName(),
+                 (uint32)cheatMask);
+    }
 
     for (uint8 i = 0; i < MAX_ACTIVITY_TYPE; i++)
     {
@@ -5014,13 +5018,19 @@ bool PlayerbotAI::AllowActivity(ActivityType activityType, bool checkNow)
 {
     const int activityIndex = static_cast<int>(activityType);
 
-    if (!allowActiveCheckTimer[activityIndex])
+    // The first call used to set the timer and return the initial false cache
+    // without evaluating AllowActive(). That made the first movement dispatch
+    // after login look like a low-activity bot and teleport its first leg.
+    // Evaluate on the first call; the normal 4.5-5s cache applies afterwards.
+    bool const firstCheck = allowActiveCheckTimer[activityIndex] == 0;
+    if (firstCheck)
         allowActiveCheckTimer[activityIndex] = getMSTime();
 
     // 4500ms base + 0–499ms per-bot offset = 4500–4999ms, capping at just under 5 seconds
     uint32 offset = bot->GetGUID().GetCounter() % 500;
 
-    if (!checkNow && getMSTime() < (allowActiveCheckTimer[activityIndex] + 4500 + offset))
+    if (!checkNow && !firstCheck &&
+        getMSTime() < (allowActiveCheckTimer[activityIndex] + 4500 + offset))
         return allowActive[activityIndex];
 
     const bool allowed = AllowActive(activityType);
