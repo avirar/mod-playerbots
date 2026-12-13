@@ -30,6 +30,8 @@
 #include "Timer.h"
 #include "Transport.h"
 #include "TransportMgr.h"
+#include "World.h"
+#include "WorldConfig.h"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +54,12 @@ namespace
     constexpr float FLIGHT_MASTER_HANDOFF_DISTANCE = 20.0f;
     constexpr float TRANSPORT_DOCK_REACHED_DISTANCE = 5.0f;
     constexpr float AREA_TRIGGER_EXIT_ADJACENT_DISTANCE = 20.0f;
+    constexpr float TAXI_BOARDING_SECONDS = 5.0f;
+    constexpr float DEFAULT_TAXI_FLIGHT_SPEED = 32.0f;
+
+    // A dock more than 20y below the transport stop is a tower base, not a boarding
+    // platform. The bot must walk up the inner ramp to the top dock first.
+    constexpr float MAX_TRANSPORT_BOARDING_HEIGHT = 20.0f;
 
     constexpr uint32 MIN_STRUCTURAL_WALK_LINKS = 3;
 
@@ -209,6 +217,16 @@ float TravelNodePath::getCost(Player* bot, uint32 cGold)
 
     if (bot)
     {
+        // A boat or zeppelin with a team is only for that team. A neutral transport is
+        // open to both teams.
+        if (getPathType() == TravelNodePathType::transport && pathObject)
+        {
+            TransportTeam const team = TravelNodeMap::instance().GetTransportTeam(pathObject);
+            if ((team == TransportTeam::Horde && bot->GetTeamId() != TEAM_HORDE) ||
+                (team == TransportTeam::Alliance && bot->GetTeamId() != TEAM_ALLIANCE))
+                return -1.0f;
+        }
+
         if (getPathType() == TravelNodePathType::staticPortal && pathObject)
         {
             // A faction portal (the Dalaran enclaves, the faction Shattrath portals) is only for its
@@ -309,7 +327,25 @@ float TravelNodePath::getCost(Player* bot, uint32 cGold)
     else if (getPathType() == TravelNodePathType::flightPath)
         return -1.0f;
 
-    if (getPathType() != TravelNodePathType::walk)
+    if (getPathType() == TravelNodePathType::transport)
+    {
+        // extraCost is the ride time and the mean wait, set at generation and for each
+        // loaded link. A boarding link has a small cost and no ride time.
+        if (extraCost > 0.0f)
+            timeCost = extraCost * modifier;
+        else
+            timeCost = (distance / speed) * modifier;
+    }
+    else if (getPathType() == TravelNodePathType::flightPath)
+    {
+        // The flight time comes from the taxi path points. A link with no points is not
+        // usable.
+        if (extraCost <= 0.0f)
+            return -1.0f;
+
+        timeCost = extraCost * modifier;
+    }
+    else if (getPathType() != TravelNodePathType::walk)
         timeCost = extraCost * modifier;
     else
         timeCost = (runDistance / speed + swimDistance / swimSpeed) * modifier;
@@ -336,6 +372,25 @@ bool TravelNodePath::SetTransportRideCost(uint32 entry)
 
     float const roundTrip = float(transport->pathTime) / IN_MILLISECONDS;
     extraCost = rideLength / goInfo->moTransport.moveSpeed + roundTrip * MEAN_WAIT_SHARE_OF_ROUND_TRIP;
+    return true;
+}
+
+bool TravelNodePath::SetTaxiRideCost()
+{
+    float const configuredSpeed = sWorld->getFloatConfig(CONFIG_TAXI_FLIGHT_SPEED);
+    float const taxiSpeed = configuredSpeed > 1.0f ? configuredSpeed : DEFAULT_TAXI_FLIGHT_SPEED;
+
+    float rideLength = 0.0f;
+    for (size_t i = 1; i < path.size(); ++i)
+        if (path[i].GetMapId() == path[i - 1].GetMapId())
+            rideLength += path[i].distance(path[i - 1]);
+
+    if (rideLength <= 0.0f)
+        return false;
+
+    // The taxi waits for the bot at the flight master, so the estimate has no mean wait.
+    // The boarding time covers the takeoff and the landing.
+    extraCost = rideLength / taxiSpeed + TAXI_BOARDING_SECONDS;
     return true;
 }
 
@@ -1760,9 +1815,6 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
     if (start == goal)
         return TravelNodeRoute();
 
-    // Enables the exit at the map seam in the main loop below.
-    bool const crossMap = start->GetMapId() != goal->GetMapId();
-
     // Basic A* algorithm
     std::unordered_map<TravelNode*, TravelNodeStub> m_stubs;
 
@@ -1803,11 +1855,10 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
         currentNode->closed = true;
         expansions++;
 
-        // For a goal on a different map, stop at the first walkable node on the map of the
-        // goal. The bot makes a new plan after the map crossing. Callers find the shorter
-        // route with back() != goal.
-        if (currentNode->dataNode == goal ||
-            (crossMap && currentNode->dataNode->GetMapId() == goal->GetMapId() && currentNode->dataNode->isWalking()))
+        // Search to the goal on its own map. A full cross-map search prices the leg
+        // after the map crossing, so a portal that lands far from the goal does not
+        // look cheaper than a transport that lands near it.
+        if (currentNode->dataNode == goal)
         {
             TravelNodeStub* parent = currentNode->parent;
 
@@ -1826,8 +1877,8 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
                 std::ostringstream names;
                 for (TravelNode* n : path)
                     names << (names.tellp() ? " -> " : "") << n->getName();
-                LOG_INFO("playerbots", "[Route] {} expansions={} nodes={} path={}", bot->GetName(), expansions,
-                         path.size(), names.str());
+                LOG_INFO("playerbots", "[Route] {} expansions={} nodes={} cost={:.1f} path={}", bot->GetName(),
+                         expansions, path.size(), currentNode->costFromStart, names.str());
             }
             return TravelNodeRoute(path);
         }
@@ -1851,12 +1902,13 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
 
             // A transport edge with no boarding entry and a large vertical offset is a
             // generated shortcut (for example a tower base linked to a zeppelin's hover
-            // node), not a ride. Walking it makes the bot glide through the air.
+            // node), not a ride. Walking it makes the bot glide through the air. The
+            // valid Orgrimmar and Undercity docks are up to 58y below the stop.
             if (linkPath->getPathType() == TravelNodePathType::transport &&
                 (IsLiftDecoration(linkPath->getPathObject()) ||
                  (!linkPath->getPathObject() &&
                   std::fabs(currentNode->dataNode->getPosition()->GetPositionZ() -
-                            linkNode->getPosition()->GetPositionZ()) > 20.0f)))
+                            linkNode->getPosition()->GetPositionZ()) > MAX_TRANSPORT_BOARDING_HEIGHT)))
                 continue;
 
             float linkCost = linkPath->getCost(bot, currentNode->currentGold);
@@ -1979,6 +2031,8 @@ WorldPosition TravelNodeMap::GetTransportDock(WorldPosition const& shipPos, uint
 
     TravelNode* best = nullptr;
     float bestDist = maxDist;
+    TravelNode* bestRoute = nullptr;
+    float bestRouteDist = maxDist;
     for (TravelNode* node : _nodes)
     {
         WorldPosition const* pos = node->getPosition();
@@ -1987,6 +2041,11 @@ WorldPosition TravelNodeMap::GetTransportDock(WorldPosition const& shipPos, uint
 
         float const dist = level ? pos->GetExactDist(&shipPos) : pos->GetExactDist2d(&shipPos);
         if (dist >= bestDist)
+            continue;
+
+        // A zeppelin stop is about 17y above the top dock. A tower base at the same
+        // x/y is 50-121y below the stop and is not a dock. Reject it.
+        if (!level && std::fabs(pos->GetPositionZ() - shipPos.GetPositionZ()) > maxDist)
             continue;
 
         bool onRoute = false;
@@ -2016,7 +2075,17 @@ WorldPosition TravelNodeMap::GetTransportDock(WorldPosition const& shipPos, uint
             best = node;
             bestDist = dist;
         }
+        else if (level && onRoute && !boards && dist < bestRouteDist)
+        {
+            // A static lift platform is the on-route node itself. The top may have entry
+            // nodes with boarding links, but the bottom often has only walk links.
+            bestRoute = node;
+            bestRouteDist = dist;
+        }
     }
+
+    if (!best)
+        best = bestRoute;
 
     return best ? *best->getPosition() : WorldPosition();
 }
@@ -3224,10 +3293,9 @@ void TravelNodeMap::generateTaxiPaths()
         for (auto& n : nodes)
             ppath.push_back(WorldPosition(n->mapid, n->x, n->y, n->z, 0.0));
 
-        float totalTime = startPos.getPathLength(ppath) / (4.5f * 8.0f);
-
-        TravelNodePath travelPath(0.1f, totalTime, (uint8)TravelNodePathType::flightPath, i, true);
+        TravelNodePath travelPath(0.1f, 0.0f, (uint8)TravelNodePathType::flightPath, i, true);
         travelPath.setPath(ppath);
+        travelPath.SetTaxiRideCost();
 
         // Do not replace a valid walk link. The position lookup can find a node that is not a
         // flight master, for example an innkeeper. Check hasLinkTo, not hasPathTo. Failed walk
@@ -3445,6 +3513,32 @@ void TravelNodeMap::generateAll()
     TravelMgr::instance().loadMapTransfers();
 }
 
+void TravelNodeMap::LoadTransportTeams()
+{
+    _transportTeams.clear();
+
+    QueryResult result = WorldDatabase.Query("SELECT entry, name FROM transports");
+    if (!result)
+        return;
+
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 const entry = fields[0].Get<uint32>();
+        std::string const name = fields[1].Get<std::string>();
+
+        TransportTeam team = TransportTeam::Any;
+        if (name.find("Horde") != std::string::npos)
+            team = TransportTeam::Horde;
+        else if (name.find("Alliance") != std::string::npos)
+            team = TransportTeam::Alliance;
+
+        _transportTeams[entry] = team;
+    } while (result->NextRow());
+
+    LOG_INFO("playerbots", ">> Loaded {} transport teams.", _transportTeams.size());
+}
+
 void TravelNodeMap::Init()
 {
     if (initialized)
@@ -3456,6 +3550,7 @@ void TravelNodeMap::Init()
     if (!sPlayerbotAIConfig.EnableTravelNodes)
         return;
 
+    LoadTransportTeams();
     LoadNodeStore();
     calcMapOffset();
 
@@ -3879,10 +3974,16 @@ void TravelNodeMap::LoadNodeStore()
         }
     }
 
+    // The saved ride costs can be stale. Recompute them from the saved path points at
+    // each startup, so that the route cost follows the current speed and the path.
     for (TravelNode* node : _nodes)
         for (auto& [toNode, nodePath] : *node->getPaths())
+        {
             if (nodePath.getPathType() == TravelNodePathType::transport)
                 nodePath.SetTransportRideCost(nodePath.getPathObject());
+            else if (nodePath.getPathType() == TravelNodePathType::flightPath)
+                nodePath.SetTaxiRideCost();
+        }
 }
 
 void TravelNodeMap::calcMapOffset()

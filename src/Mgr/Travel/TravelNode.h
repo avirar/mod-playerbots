@@ -112,6 +112,16 @@ enum class TravelNodePathType : uint8
     staticPortal = 6
 };
 
+// The team that can use a boat or zeppelin. The transports table name gives the team,
+// for example "(Zeppelin, Horde ("The Zephyr"))" or "(Boat, Alliance ("The Lady Mehley"))".
+// Any is a neutral transport, for example the Booty Bay boats.
+enum class TransportTeam : uint8
+{
+    Any = 0,
+    Horde = 1,
+    Alliance = 2
+};
+
 struct LinkProbeResult
 {
     std::vector<WorldPosition> path;
@@ -190,6 +200,7 @@ public:
     void setPath(std::vector<WorldPosition> path1) { path = std::move(path1); }
 
     bool SetTransportRideCost(uint32 entry);
+    bool SetTaxiRideCost();
 
     void setPathType(TravelNodePathType pathType1) { pathType = pathType1; }
 
@@ -686,6 +697,14 @@ public:
 
     WorldPosition GetTransportDock(WorldPosition const& shipPos, uint32 entry, float maxDist, bool level = false);
 
+    // The team of a boat or zeppelin, read from the transports table at startup. A transport
+    // with no faction in the table name is neutral.
+    TransportTeam GetTransportTeam(uint32 entry) const
+    {
+        auto const it = _transportTeams.find(entry);
+        return it == _transportTeams.end() ? TransportTeam::Any : it->second;
+    }
+
     static WorldPosition GetLiftFloor(uint32 entry, WorldPosition const& origin);
     static bool IsLiftDecoration(uint32 entry);
 
@@ -706,18 +725,16 @@ public:
     // does not depend on the runtime budget.
     static constexpr uint32 SEARCH_BUDGET_UNLIMITED = 0;
 
-    // Finds the best nodePath between two nodes (A* on the node graph). For a goal on a different
-    // map, the route can end at the first walkable node on the map of the goal, not at the goal.
-    // The caller finds this case with back() != goal. The executor makes a new plan after the
-    // map crossing. searchBudget limits the expansions. When the budget is used up, the function
-    // returns an empty route, the same as when there is no route.
+    // Finds the best nodePath between two nodes (A* on the node graph). The search runs
+    // across maps, so the route prices the leg after each map crossing and ends at the
+    // goal when it is reachable. searchBudget limits the expansions. When the budget is
+    // used up, the function returns an empty route, the same as when there is no route.
     TravelNodeRoute GetNodeRoute(TravelNode* start, TravelNode* goal, Player* bot,
                                  uint32 searchBudget = SEARCH_BUDGET_DEFAULT, int64 presetGold = -1,
                                  bool* budgetExhausted = nullptr);
 
     // Selects the nearest start and end nodes for two world positions and runs A* between them.
-    // Only the debug command uses it. A route to a different map can end at a map seam, not at
-    // the end node.
+    // Only the debug command uses it.
     TravelNodeRoute FindRouteNearestNodes(WorldPosition startPos, WorldPosition endPos,
                                           std::vector<WorldPosition>& startPath, Player* bot = nullptr);
 
@@ -786,6 +803,10 @@ private:
     // and the data for each component at DEBUG.
     void logComponentConnectivity();
 
+    // Reads the team of each boat and zeppelin from the transports table. The world thread
+    // calls it one time at startup.
+    void LoadTransportTeams();
+
     static uint32 TravelBudgetFor(Player* bot);
     uint32 pruneCheatingWalkLinks(std::vector<TravelNode*> const& scanNodes);
 
@@ -798,6 +819,8 @@ private:
 
     std::unordered_map<uint32, std::vector<uint32>> taxiGraph;
     std::map<uint32, std::map<uint32, std::vector<uint32>>> taxiPathCache;
+
+    std::unordered_map<uint32, TransportTeam> _transportTeams;
 
     std::vector<TravelNode*> _nodes;
 

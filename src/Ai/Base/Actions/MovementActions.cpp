@@ -3112,6 +3112,14 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
         {
             if (!next.entry)
                 return false;
+
+            // A static lift is not a ship at a dock: the platform moves between floors and
+            // the route point is only one of the stops. Let the lift handler below board
+            // it; the ship path has no deck point at the lift stop.
+            GameObjectTemplate const* nextTemplate = sObjectMgr->GetGameObjectTemplate(next.entry);
+            if (nextTemplate && nextTemplate->type == GAMEOBJECT_TYPE_TRANSPORT)
+                return false;
+
             Map* map = bot->GetMap();
             if (!map)
                 return false;
@@ -3372,8 +3380,20 @@ MovementAction::TransportStep MovementAction::BoardTransport(Transport* transpor
 
     // At a larger distance, the bot must first walk to the dock. Use only the horizontal distance:
     // the origin of a zeppelin is 40-60y above the dock at the base of its tower.
-    if (bot->GetExactDist2d(transport) > TRANSPORT_BOARD_DISTANCE)
+    bool const logMove = botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
+    float const transportDist2d = bot->GetExactDist2d(transport);
+    if (logMove)
+        LOG_INFO("playerbots",
+                 "[BoardZep] {} entry={} bot=({:.1f},{:.1f},{:.1f}) transport=({:.1f},{:.1f},{:.1f}) dist2d={:.1f}",
+                 bot->GetName(), transport->GetEntry(), bot->GetPositionX(), bot->GetPositionY(),
+                 bot->GetPositionZ(), transport->GetPositionX(), transport->GetPositionY(), transport->GetPositionZ(),
+                 transportDist2d);
+
+    if (transportDist2d > TRANSPORT_BOARD_DISTANCE)
     {
+        if (logMove)
+            LOG_INFO("playerbots", "[BoardZep] {} distance too large: {:.1f} > {:.1f}", bot->GetName(),
+                     transportDist2d, TRANSPORT_BOARD_DISTANCE);
         boardStepping = false;
         return TransportStep::NotReady;
     }
@@ -3392,21 +3412,40 @@ MovementAction::TransportStep MovementAction::BoardTransport(Transport* transpor
 
     if (!IsTransportStopped(transport))
     {
+        if (logMove)
+            LOG_INFO("playerbots",
+                     "[BoardZep] {} not stopped transport=({:.2f},{:.2f},{:.2f}) dockPos=({:.2f},{:.2f},{:.2f}) "
+                     "diff={:.2f} elapsed={}ms",
+                     bot->GetName(), transport->GetPositionX(), transport->GetPositionY(), transport->GetPositionZ(),
+                     dockingPos.GetPositionX(), dockingPos.GetPositionY(), dockingPos.GetPositionZ(),
+                     dockingPos.GetExactDist(transport), getMSTimeDiff(dockingSinceMs, getMSTime()));
         boardStepping = false;
         return TransportStep::NotReady;
     }
 
     if (boardStepping)
     {
-        if (bot->GetExactDist2d(boardTarget.GetPositionX(), boardTarget.GetPositionY()) < 1.5f &&
-            IsStandingOnTransport(transport, bot))
+        bool const atBoardTarget =
+            bot->GetExactDist2d(boardTarget.GetPositionX(), boardTarget.GetPositionY()) < 1.5f;
+        bool const onTransport = IsStandingOnTransport(transport, bot);
+        bool const atTransportCenter =
+            bot->GetExactDist2d(transport) < 6.0f &&
+            std::fabs(bot->GetPositionZ() - boardTarget.GetPositionZ()) < 2.0f;
+
+        if ((atBoardTarget && onTransport) || atTransportCenter)
         {
+            if (logMove)
+                LOG_INFO("playerbots", "[BoardZep] {} AddPassenger entry={} atCenter={}", bot->GetName(),
+                         transport->GetEntry(), atTransportCenter ? 1 : 0);
             transport->AddPassenger(bot, true);
             bot->StopMovingOnCurrentPos();
 
-            if (IsSelfBot(bot))
-                bot->TeleportTo(bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
-                                bot->GetOrientation(), TELE_TO_NOT_LEAVE_TRANSPORT);
+            // The tower netting can block the last few yards to the deck. Step the
+            // passenger onto the deck point; the transport keeps the relative position.
+            if (IsSelfBot(bot) ||
+                bot->GetExactDist2d(boardTarget.GetPositionX(), boardTarget.GetPositionY()) > 1.5f)
+                bot->TeleportTo(bot->GetMapId(), boardTarget.GetPositionX(), boardTarget.GetPositionY(),
+                                boardTarget.GetPositionZ(), bot->GetOrientation(), TELE_TO_NOT_LEAVE_TRANSPORT);
 
             EmitDebugMove("Transport:board", "deck", bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
             AI_VALUE(LastMovement&, "last movement").rideBoardedAt = WorldPosition(transport);
@@ -3427,31 +3466,75 @@ MovementAction::TransportStep MovementAction::BoardTransport(Transport* transpor
 
     WorldPosition const dock = GetStopDock(transport);
     if (!IsSet(dock))
+    {
+        if (logMove)
+            LOG_INFO("playerbots", "[BoardZep] {} no stop dock for entry={}", bot->GetName(),
+                     transport->GetEntry());
         return TransportStep::NotReady;
+    }
 
     Position deck;
-    if (!FindDeckPoint(transport, dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ(), deck))
+    if (!FindDeckPoint(transport, dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ(), deck, 0.0f, 0.5f))
+    {
+        if (logMove)
+            LOG_INFO("playerbots", "[BoardZep] {} no deck point dock=({:.1f},{:.1f},{:.1f})",
+                     bot->GetName(), dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ());
         return TransportStep::NotReady;
+    }
+
+    float const deckGap = bot->GetExactDist2d(deck.GetPositionX(), deck.GetPositionY());
+    if (deckGap > TRANSPORT_STEP_ACROSS)
+    {
+        // The ship is at the stop but the bot is still on the approach. Walk the
+        // normal path to the top dock first: a straight line from the ramp crosses
+        // the tower and never reaches the deck.
+        if (logMove)
+            LOG_INFO("playerbots", "[BoardZep] {} deck gap too large: {:.1f} > {:.1f} deck=({:.1f},{:.1f},{:.1f})",
+                     bot->GetName(), deckGap, TRANSPORT_STEP_ACROSS, deck.GetPositionX(), deck.GetPositionY(),
+                     deck.GetPositionZ());
+        return TransportStep::NotReady;
+    }
 
     Position meshEnd;
     if (!FindMeshEnd(bot, dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ(), deck, meshEnd))
-        return TransportStep::NotReady;
+    {
+        // A zeppelin deck is a dynamic object and is not on the navmesh. When the deck
+        // is close to the top dock, walk straight to it.
+        if (logMove)
+            LOG_INFO("playerbots",
+                     "[BoardZep] {} deck near, walk straight deck=({:.1f},{:.1f},{:.1f}) gap={:.1f}",
+                     bot->GetName(), deck.GetPositionX(), deck.GetPositionY(), deck.GetPositionZ(), deckGap);
+        boardTarget = deck;
+        boardStepping = true;
+        WalkStraight(bot, deck);
+        return TransportStep::Walking;
+    }
+
+    if (logMove)
+        LOG_INFO("playerbots",
+                 "[BoardZep] {} dock=({:.1f},{:.1f},{:.1f}) deck=({:.1f},{:.1f},{:.1f}) "
+                 "meshEnd=({:.1f},{:.1f},{:.1f}) deckGap={:.1f} botZ={:.1f}",
+                 bot->GetName(), dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ(), deck.GetPositionX(),
+                 deck.GetPositionY(), deck.GetPositionZ(), meshEnd.GetPositionX(), meshEnd.GetPositionY(),
+                 meshEnd.GetPositionZ(), deckGap, bot->GetPositionZ());
 
     if (meshEnd.GetPositionZ() < dock.GetPositionZ() - 2.0f)
+    {
+        if (logMove)
+            LOG_INFO("playerbots", "[BoardZep] {} mesh end below dock meshEnd.z={:.1f} dock.z={:.1f}",
+                     bot->GetName(), meshEnd.GetPositionZ(), dock.GetPositionZ());
         return TransportStep::NotReady;
+    }
 
     if (bot->GetExactDist2d(meshEnd.GetPositionX(), meshEnd.GetPositionY()) > 1.5f ||
         std::fabs(bot->GetPositionZ() - meshEnd.GetPositionZ()) > 2.0f)
     {
-        bot->ClearUnitState(UNIT_STATE_IGNORE_PATHFINDING);
-        bot->GetMotionMaster()->MovePoint(0, meshEnd.GetPositionX(), meshEnd.GetPositionY(), meshEnd.GetPositionZ(),
-                                          FORCED_MOVEMENT_NONE, 0.0f, 0.0f, true, false);
+        // The last step is onto the dynamic deck, which is not on the navmesh. A
+        // pathfound move from the lip below the dock finds no path and is re-issued
+        // every tick, so the bot never reaches the deck. Walk straight instead.
+        WalkStraight(bot, meshEnd);
         return TransportStep::Walking;
     }
-
-    float const gap = bot->GetExactDist2d(deck.GetPositionX(), deck.GetPositionY());
-    if (gap > TRANSPORT_STEP_ACROSS)
-        return TransportStep::NotReady;
 
     boardTarget = deck;
     boardStepping = true;
@@ -3557,7 +3640,10 @@ MovementAction::TransportStep MovementAction::LeaveTransport(Transport* transpor
 
         Position exit;
         if (!FindLiftExit(transport, landing, bot->GetPositionZ(), exit))
-            return detach("no exit off the lift");
+        {
+            // Do not detach at the shaft. Hold on the lift until the exit is valid.
+            return TransportStep::NotReady;
+        }
 
         WalkStraight(bot, exit);
         return TransportStep::Walking;
@@ -3592,6 +3678,39 @@ MovementAction::TransportStep MovementAction::LeaveTransport(Transport* transpor
 
     if (!stopped)
         return TransportStep::NotReady;
+
+    bool const landingNear =
+        onDeck &&
+        bot->GetExactDist2d(landing.GetPositionX(), landing.GetPositionY()) <= TRANSPORT_STEP_ACROSS &&
+        std::fabs(bot->GetPositionZ() - landing.GetPositionZ()) <= 2.0f;
+    if (!haveEdge && landingNear)
+    {
+        if (bot->GetExactDist2d(landing.GetPositionX(), landing.GetPositionY()) < 1.0f)
+            return detach("at the near landing");
+
+        bool const clear = bot->GetMap()->isInLineOfSight(
+            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ() + 1.0f,
+            landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ() + 1.0f,
+            bot->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing);
+        if (!clear)
+        {
+            // The tower netting blocks the straight step. The zep deck is dynamic and not on
+            // the navmesh, so step off at the landing instead of walking into the netting.
+            LOG_INFO("playerbots", "[LeaveZep] {} netting blocks landing, step off at landing", bot->GetName());
+            transport->RemovePassenger(bot, true);
+            bot->StopMovingOnCurrentPos();
+            bot->TeleportTo(landing.GetMapId(), landing.GetPositionX(), landing.GetPositionY(),
+                            landing.GetPositionZ(), bot->GetOrientation());
+            return TransportStep::Done;
+        }
+
+        LOG_INFO("playerbots",
+                 "[LeaveZep] {} walk to landing landing=({:.1f},{:.1f},{:.1f}) bot=({:.1f},{:.1f},{:.1f})",
+                 bot->GetName(), landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ(),
+                 bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
+        WalkStraight(bot, landing);
+        return TransportStep::Walking;
+    }
 
     if (!haveEdge)
         return TransportStep::NotReady;
@@ -3924,6 +4043,17 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
 
     // 11. TRANSPORT LOGISTICS. Near a dock: if the ship is there, board it. If not, wait.
 
+    // A ride that ended at the boarding dock (for example after a failed disembark) must not
+    // mark the transport completed forever. Clear the completed entry at the boarding dock.
+    if (lastMove.lastCompletedTransportEntry && IsSet(lastMove.rideBoardedAt) &&
+        botPos.GetExactDist2d(lastMove.rideBoardedAt.GetPositionX(),
+                              lastMove.rideBoardedAt.GetPositionY()) < TRANSPORT_BOARD_DISTANCE)
+    {
+        LOG_INFO("playerbots", "[MoveTo2] {} clear completed transport {} at boarding dock",
+                 bot->GetName(), lastMove.lastCompletedTransportEntry);
+        lastMove.lastCompletedTransportEntry = 0;
+    }
+
     // Transport boarding.
     PathNodePoint const* boardP = nullptr;
     for (PathNodePoint const& p : lastMove.lastPath.GetPathRef())
@@ -3991,6 +4121,12 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
                 std::vector<PathNodePoint> dry;
                 for (PathNodePoint const& p : path.GetPathRef())
                 {
+                    // A transport that the bot already finished is still in the full path.
+                    // Do not cut the dry path at it, or the bot walks back to the old dock
+                    // instead of the ship that is ahead.
+                    if (p.type == PathNodeType::NODE_TRANSPORT && p.entry && p.entry == lastMove.lastCompletedTransportEntry)
+                        continue;
+
                     if (p.type == PathNodeType::NODE_TRANSPORT &&
                         (isLift || (!dry.empty() && dry.back().type == PathNodeType::NODE_TRANSPORT)))
                         break;
@@ -4027,6 +4163,16 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     if (logMove)
         LOG_INFO("playerbots", "[MoveTo2] {} clip {} -> {} localMove={} ignoreEnemies={}", bot->GetName(),
                  clipBefore, path.size(), localMove, ignoreEnemyTargets);
+
+    // A transport point is a special step, not a walk target. If the transport is not
+    // here, hold at the dock instead of dispatching a one-point MovePoint to the stop.
+    if (path.size() == 1 && path[0].type == PathNodeType::NODE_TRANSPORT && !bot->GetTransport())
+    {
+        LOG_INFO("playerbots", "[MoveTo2] {} holding at transport node entry={}", bot->GetName(), path[0].entry);
+        bot->StopMoving();
+        botAI->SetNextCheckDelay(1000);
+        return true;
+    }
 
     // If the destination is not underwater, move the underwater waypoints to the water
     // surface. Thus the bot swims on the surface and does not dive.

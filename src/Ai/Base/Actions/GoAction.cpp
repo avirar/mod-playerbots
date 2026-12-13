@@ -23,7 +23,9 @@ char* strstri(char const* haystack, char const* needle);
 bool GoAction::Execute(Event event)
 {
     Player* master = GetMaster();
-    if (!master)
+    // A random bot has no master. The console `exec` command sends the command as the
+    // bot itself; allow that sender so the bot can be told to travel in tests.
+    if (!master && event.getOwner() != bot)
         return false;
 
     std::string const param = event.getParam();
