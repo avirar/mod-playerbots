@@ -22,13 +22,17 @@ char* strstri(char const* haystack, char const* needle);
 
 bool GoAction::Execute(Event event)
 {
-    Player* master = GetMaster();
-    // A random bot has no master. The console `exec` command sends the command as the
-    // bot itself; allow that sender so the bot can be told to travel in tests.
-    if (!master && event.getOwner() != bot)
-        return false;
-
     std::string const param = event.getParam();
+
+    // The console `exec` command sends the command as the bot itself. A random bot can
+    // have no master, so `go travel` must not depend on one; the chat command security
+    // gate still decides who may send it.
+    if (param.rfind("travel ", 0) == 0 && param.size() > 7)
+        return GoTravelTo(param.substr(7));
+
+    Player* master = GetMaster();
+    if (!master)
+        return false;
     if (param == "?")
     {
         float x = bot->GetPositionX();
@@ -40,9 +44,6 @@ bool GoAction::Execute(Event event)
         botAI->TellMaster(out.str());
         return true;
     }
-
-    if (param.rfind("travel ", 0) == 0 && param.size() > 7)
-        return GoTravelTo(param.substr(7));
 
     GuidVector gos = ChatHelper::parseGameobjects(param);
     if (!gos.empty())

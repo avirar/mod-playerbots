@@ -3016,7 +3016,11 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
                     spellInfo = triggered;
             }
 
-            if (!spellInfo->HasEffect(SPELL_EFFECT_TELEPORT_UNITS))
+            // Most portals use a direct teleport effect. The Undercity/Silvermoon
+            // Orb of Translocation uses SPELL_EFFECT_SCRIPT_EFFECT and teleports in
+            // its spell script; using the game object still works.
+            if (!spellInfo->HasEffect(SPELL_EFFECT_TELEPORT_UNITS) &&
+                !spellInfo->HasEffect(SPELL_EFFECT_SCRIPT_EFFECT))
                 return false;
 
             // Mounted bots: dismount when the bot does not fly, or when it flies low

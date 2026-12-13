@@ -1913,7 +1913,9 @@ TravelNodeRoute TravelNodeMap::GetNodeRoute(TravelNode* start, TravelNode* goal,
 
             float linkCost = linkPath->getCost(bot, currentNode->currentGold);
 
-            if (linkCost <= 0)
+            // A zero cost is valid (a free portal, for example). Only a negative cost
+            // marks an unusable link.
+            if (linkCost < 0)
                 continue;
 
             childNode = &m_stubs.insert(std::make_pair(linkNode, TravelNodeStub(linkNode))).first->second;

@@ -11,12 +11,19 @@
 
 void GoTravel::Start(PlayerbotAI* botAI, WorldPosition const& destination, std::string const& name)
 {
-    GoTravelInfo& info = botAI->GetAiObjectContext()->GetValue<GoTravelInfo&>("go travel")->Get();
+    GoTravelInfo& before = botAI->GetAiObjectContext()->GetValue<GoTravelInfo&>("go travel")->Get();
 
     // A new destination during a trip keeps the follow state from before the first destination.
-    if (!info.active)
-        info.restoreFollow = botAI->HasStrategy("follow", BOT_STATE_NON_COMBAT);
+    bool const restoreFollow =
+        before.active ? before.restoreFollow : botAI->HasStrategy("follow", BOT_STATE_NON_COMBAT);
 
+    // Add the travel strategy without removing follow: a strategy removal rebuilds the
+    // default set, which re-adds new rpg/grind/quest and starves the travel action.
+    if (!botAI->HasStrategy("travel", BOT_STATE_NON_COMBAT))
+        botAI->ChangeStrategy("+travel", BOT_STATE_NON_COMBAT);
+
+    GoTravelInfo& info = botAI->GetAiObjectContext()->GetValue<GoTravelInfo&>("go travel")->Get();
+    info.restoreFollow = restoreFollow;
     info.destination = destination;
     info.name = name;
     info.active = true;
@@ -29,7 +36,6 @@ void GoTravel::Start(PlayerbotAI* botAI, WorldPosition const& destination, std::
     LOG_INFO("playerbots", "[GoTravel] {} start '{}' map{} ({:.0f},{:.0f},{:.0f})", botAI->GetBot()->GetName(),
              name, destination.GetMapId(), destination.GetPositionX(), destination.GetPositionY(),
              destination.GetPositionZ());
-    botAI->ChangeStrategy("-follow,+travel", BOT_STATE_NON_COMBAT);
 }
 
 void GoTravel::End(PlayerbotAI* botAI, bool restoreFollow)
