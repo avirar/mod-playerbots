@@ -20,6 +20,7 @@
 #include "ExternalEventHelper.h"
 #include "GameObjectData.h"
 #include "GameTime.h"
+#include "GoTravelValue.h"
 #include "GuildMgr.h"
 #include "LFGMgr.h"
 #include "LastMovementValue.h"
@@ -64,6 +65,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
 namespace
 {
@@ -267,10 +269,40 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     else
         nextAICheckDelay = 0;
 
+    bool const probeStuck = bot && sRandomPlayerbotMgr.IsTestBot(bot->GetGUID().GetCounter());
+    auto logStuck = [&](char const* why)
+    {
+        if (!probeStuck)
+            return;
+
+        static std::unordered_map<uint32, uint32> lastLog;
+        uint32 const id = bot->GetGUID().GetCounter();
+        uint32 const now = getMSTime();
+        auto it = lastLog.find(id);
+        if (it != lastLog.end() && now - it->second < 2000)
+            return;
+        lastLog[id] = now;
+
+        Spell* gen = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        Spell* chan = bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+        LOG_INFO("playerbots",
+                 "[Stuck] {} why={} delay={} tele={} world={} logout={} remove={} gen={}:{} chan={}:{} moving={}",
+                 bot->GetName(), why, nextAICheckDelay, bot->IsBeingTeleported() ? 1 : 0,
+                 bot->IsInWorld() ? 1 : 0,
+                 (bot->GetSession() && bot->GetSession()->IsLoggingOut()) ? 1 : 0,
+                 bot->IsDuringRemoveFromWorld() ? 1 : 0,
+                 gen && gen->GetSpellInfo() ? gen->GetSpellInfo()->Id : 0, gen ? static_cast<int>(gen->getState()) : -1,
+                 chan && chan->GetSpellInfo() ? chan->GetSpellInfo()->Id : 0,
+                 chan ? static_cast<int>(chan->getState()) : -1, bot->isMoving() ? 1 : 0);
+    };
+
     // Early return if bot is in invalid state
     if (!bot || !bot->GetSession() || !bot->IsInWorld() || bot->IsBeingTeleported() ||
         bot->GetSession()->IsLoggingOut() || bot->IsDuringRemoveFromWorld())
+    {
+        logStuck("invalid");
         return;
+    }
 
     // Bots send no movement opcodes, so m_lastFallZ stays frozen and Player::IsFalling() (a Z test
     // against it) blocks LFG teleports. Unit::IsFalling() is the flag test, so real falls keep theirs.
@@ -326,10 +358,17 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
 
     bool doMinimalReaction = minimal || !AllowActivity(REACT_ACTIVITY);
     if (UpdateAIReaction(elapsed, doMinimalReaction, !bot->IsInFlight()))
+    {
+        logStuck("reaction");
         return;
+    }
 
     if (!CanUpdateAI())
+    {
+        if (nextAICheckDelay > 3000)
+            logStuck("waiting");
         return;
+    }
 
     // Handle a spell that is still in its preparing phase (including channeled spells).
     Spell* currentSpell = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
@@ -410,6 +449,7 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
                 }
 
                 // Wait for spell cast
+                logStuck("spell");
                 YieldThread(bot, GetReactDelay());
                 return;
             }
@@ -1710,7 +1750,21 @@ void PlayerbotAI::DoNextAction(bool min)
 
     bool minimal = !this->AllowActivity();
 
-    currentEngine->DoNextAction(nullptr, 0, (minimal || min));
+    bool const executed = currentEngine->DoNextAction(nullptr, 0, (minimal || min));
+    if (!executed && sRandomPlayerbotMgr.IsTestBot(bot->GetGUID().GetCounter()))
+    {
+        static std::unordered_map<uint32, uint32> lastNoAction;
+        uint32 const id = bot->GetGUID().GetCounter();
+        uint32 const now = getMSTime();
+        auto it = lastNoAction.find(id);
+        if (it == lastNoAction.end() || now - it->second >= 2000)
+        {
+            lastNoAction[id] = now;
+            LOG_INFO("playerbots", "[Stuck] {} why=no-action minimal={} travelActive={}", bot->GetName(),
+                     minimal ? 1 : 0,
+                     GetAiObjectContext()->GetValue<GoTravelInfo&>("go travel")->Get().active ? 1 : 0);
+        }
+    }
 
     if (minimal)
     {
@@ -4840,6 +4894,11 @@ bool PlayerbotAI::AllowActive(ActivityType activityType)
     if (activityType == PACKET_ACTIVITY)
         return true;
 
+    // A frozen test bot is driven by hand and must tick every AI update, otherwise the
+    // minimal-activity path replaces the movement check delay with PassiveDelay (10s).
+    if (sRandomPlayerbotMgr.IsTestBot(bot->GetGUID().GetCounter()))
+        return true;
+
     // all bots forced active, no rotation or scaling needed
     if (sPlayerbotAIConfig.BotActiveAlone >= 100 && !sPlayerbotAIConfig.BotActiveAloneSmartScale)
         return true;
@@ -5479,6 +5538,11 @@ std::string const PlayerbotAI::HandleRemoteCommand(std::string const command)
         out << target->GetPositionX() << " " << target->GetPositionY() << " " << target->GetPositionZ() << " "
             << target->GetMapId() << " " << target->GetOrientation();
         return out.str();
+    }
+    else if (command == "transport")
+    {
+        Transport* transport = bot->GetTransport();
+        return transport ? std::to_string(transport->GetEntry()) : std::string("0");
     }
     else if (command == "movement")
     {
@@ -7056,6 +7120,11 @@ void PlayerbotAI::RecordQuestAbandoned(uint32 questId, QuestAbandonReason reason
 uint32 PlayerbotAI::GetReactDelay()
 {
     uint32 base = sPlayerbotAIConfig.ReactDelay;  // Default 100(ms)
+
+    // A frozen test bot is driven by hand: a randomised 1-20s react delay would sample a lift
+    // stop at random, so hand-driven travel uses the base delay instead.
+    if (sRandomPlayerbotMgr.IsTestBot(bot->GetGUID().GetCounter()))
+        return base;
 
     // If dynamic react delay is disabled, use a static calculation
     if (!sPlayerbotAIConfig.DynamicReactDelay)

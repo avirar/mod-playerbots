@@ -26,6 +26,10 @@ LastMovement::LastMovement(LastMovement const& other)
     lastCompletedTransportEntry = other.lastCompletedTransportEntry;
     rideBoardedAt = other.rideBoardedAt;
     rideSettled = other.rideSettled;
+    antiGlidePos = other.antiGlidePos;
+    antiGlideMs = other.antiGlideMs;
+    antiGlideStrikes = other.antiGlideStrikes;
+    antiGlideCooldownMs = other.antiGlideCooldownMs;
 }
 
 void LastMovement::clear()
@@ -41,6 +45,10 @@ void LastMovement::clear()
     holdDurationMs = 0;
     lastTransportEntry = 0;
     lastCompletedTransportEntry = 0;
+    antiGlidePos = WorldPosition();
+    antiGlideMs = 0;
+    antiGlideStrikes = 0;
+    antiGlideCooldownMs = 0;
 }
 
 void LastMovement::Set([[maybe_unused]] Unit* follow)

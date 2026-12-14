@@ -14,7 +14,9 @@ namespace
 {
 bool HasArrivedAshore(GoTravelInfo const& info, Player* bot)
 {
-    if (Transport* transport = bot->GetTransport(); transport && transport->IsMotionTransport())
+    // Any transport counts, not only boats and zeppelins: a lift car can stop inside the arrival
+    // radius while the bot is still on it, and the trip must not end before the bot steps off.
+    if (bot->GetTransport())
         return false;
 
     return info.HasArrived(bot);

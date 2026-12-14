@@ -14,16 +14,19 @@
  */
 
 #include "TravelNode.h"
-#include "PlayerbotsDatabase.h"
 #include "BudgetValues.h"
 #include "ConditionMgr.h"
 #include "DatabaseEnv.h"
+#include "GameObjectModel.h"
 #include "LastMovementValue.h"
 #include "Map.h"
+#include "MapCollisionData.h"
 #include "MapMgr.h"
 #include "ModelIgnoreFlags.h"
+#include "ModelInstance.h"
 #include "PathGenerator.h"
 #include "Playerbots.h"
+#include "PlayerbotsDatabase.h"
 #include "RaceMgr.h"
 #include "ServerFacade.h"
 #include "StringFormat.h"
@@ -32,24 +35,26 @@
 #include "TransportMgr.h"
 #include "World.h"
 #include "WorldConfig.h"
+#include "WorldModel.h"
+#include "WorldModelStore.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iomanip>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <queue>
 #include <regex>
+#include <set>
+#include <tuple>
 #include <unordered_set>
 
 namespace
 {
     constexpr uint32 DISPLAY_ID_PLUNGER = 808;
-    constexpr uint32 DISPLAY_ID_SUBWAY = 3831;
-    constexpr uint32 DISPLAY_ID_VATOR = 807;
-    constexpr uint32 DISPLAY_ID_UNDERVATOR = 455;
-    constexpr uint32 DISPLAY_ID_BOAT = 3015;
-    constexpr uint32 DISPLAY_ID_ZEPPELIN = 3031;
-    constexpr uint32 DISPLAY_ID_MOONSPRAY = 7087;
     constexpr uint32 CHEAT_GOLD_BUDGET = 10000000;
     constexpr float FLIGHT_MASTER_HANDOFF_DISTANCE = 20.0f;
     constexpr float TRANSPORT_DOCK_REACHED_DISTANCE = 5.0f;
@@ -63,26 +68,649 @@ namespace
 
     constexpr uint32 MIN_STRUCTURAL_WALK_LINKS = 3;
 
-    struct LiftFloorOffset
-    {
-        uint32 entry;
-        float x;
-        float y;
-        float z;
-    };
-
-    constexpr std::array<LiftFloorOffset, 2> LIFT_FLOOR_OFFSETS = {{
-        {190118, 11.5f, 0.6f, 84.84f},
-        {183788, -254.7f, -51.9f, 0.24f},
-    }};
-
-    // Doors, gates and pulleys move in sync with a lift but are not lifts. Exclude them
-    // from the travel graph, otherwise the bot tries to board a door as a transport.
-    constexpr std::array<uint32, 11> LIFT_DECORATIONS = {
+    constexpr std::array<uint32, 14> LIFT_DECORATIONS = {
         186452, 190119,                                      // Vault of Archavon gate/pulley
         186758, 186759, 186760,                               // Howling Fjord elevator gates
-        20650, 20651, 20653, 20654, 20656, 20657              // Undercity elevator doors
+        20650, 20651, 20653, 20654, 20656, 20657,             // Undercity elevator doors
+        188514, 194584, 194587                                // Nexus base, arena pillars
     };
+
+    // ---- transport deck / dock detection -------------------------------------
+    //
+    // A transport is not on the static navmesh, so its deck and the dock beside it must
+    // come from the .vmo collision model plus the static map. The passenger deck is the
+    // lowest large walkable cluster of the model (not the canopy), and a dock is a static
+    // surface within a step of that deck, just outside a deck edge, that continues
+    // outward. The scan finds the real ramps and keeps the terrain under the car out.
+
+    constexpr float DECK_WALK_NORMAL_Z = 0.45f;
+    constexpr float DECK_RASTER_STEP = 0.6f;
+    constexpr float DECK_SURFACE_WINDOW = 2.2f;
+    constexpr float DECK_FLUSH_UP = 1.6f;
+    constexpr float DECK_FLUSH_DOWN = 2.2f;
+    constexpr float DECK_PROBE_REACH = 3.6f;
+    constexpr float DECK_MIN_CLUSTER_AREA = 4.0f;
+    constexpr float DECK_STEP_HEIGHT = 0.45f;
+    constexpr float DECK_MAX_EDGE_STEP = 0.9f;
+    constexpr float DECK_MAX_SLOPE_STEP = 1.6f;
+    constexpr float DECK_GRID_SNAP = 0.05f;
+    constexpr float DECK_MODEL_MARGIN = 0.5f;
+
+    struct DeckTriangle
+    {
+        G3D::Vector3 a;
+        G3D::Vector3 b;
+        G3D::Vector3 c;
+    };
+
+    struct DeckCluster
+    {
+        float z = 0.0f;
+        float area = 0.0f;
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float sz = 0.0f;
+    };
+
+    struct DeckContact
+    {
+        int32 i = 0;
+        int32 j = 0;
+        float px = 0.0f;
+        float py = 0.0f;
+        float wx = 0.0f;
+        float wy = 0.0f;
+        float wz = 0.0f;
+    };
+
+    struct DeckDock
+    {
+        WorldPosition pos;
+        std::string side;
+        float score = 0.0f;
+        float radius = 0.0f;
+    };
+
+    struct TransportDeck
+    {
+        bool valid = false;
+        std::string name;
+        bool isWmo = false;
+        G3D::Vector3 boundsLo;
+        G3D::Vector3 boundsHi;
+        G3D::Vector3 floor;
+        std::map<std::pair<int32, int32>, std::vector<float>> layers;
+    };
+
+    class DisplayModelOwner : public GameObjectModelOwnerBase
+    {
+    public:
+        explicit DisplayModelOwner(uint32 displayId) : _displayId(displayId) { }
+
+        [[nodiscard]] bool IsSpawned() const override { return true; }
+        [[nodiscard]] uint32 GetDisplayId() const override { return _displayId; }
+        [[nodiscard]] uint32 GetPhaseMask() const override { return 1; }
+        [[nodiscard]] G3D::Vector3 GetPosition() const override { return G3D::Vector3::zero(); }
+        [[nodiscard]] float GetOrientation() const override { return 0.0f; }
+        [[nodiscard]] float GetScale() const override { return 1.0f; }
+        void DebugVisualizeCorner(G3D::Vector3 const& /*corner*/) const override { }
+
+    private:
+        uint32 _displayId;
+    };
+
+    void RotateLocalToWorld(float lx, float ly, float o, float ox, float oy, float& wx, float& wy)
+    {
+        wx = ox + std::cos(o) * lx - std::sin(o) * ly;
+        wy = oy + std::sin(o) * lx + std::cos(o) * ly;
+    }
+
+    std::string DeckSide(float lx, float ly)
+    {
+        if (std::fabs(ly) > std::fabs(lx))
+            return ly > 0.0f ? "port" : "starboard";
+
+        return lx > 0.0f ? "forward" : "aft";
+    }
+
+    std::shared_ptr<TransportDeck const> GetTransportDeck(uint32 displayId)
+    {
+        static std::mutex cacheMutex;
+        static std::unordered_map<uint32, std::shared_ptr<TransportDeck const>> cache;
+        std::lock_guard<std::mutex> lock(cacheMutex);
+
+        auto cached = cache.find(displayId);
+        if (cached != cache.end())
+            return cached->second;
+
+        std::shared_ptr<TransportDeck> deck = std::make_shared<TransportDeck>();
+
+        std::unique_ptr<GameObjectModelOwnerBase> owner(new DisplayModelOwner(displayId));
+        std::unique_ptr<GameObjectModel> model(GameObjectModel::Create(std::move(owner), sWorld->GetDataPath()));
+        if (!model)
+        {
+            cache[displayId] = nullptr;
+            return nullptr;
+        }
+
+        deck->name = model->name;
+        deck->isWmo = model->IsMapObject();
+        deck->boundsLo = model->GetBounds().low();
+        deck->boundsHi = model->GetBounds().high();
+
+        std::shared_ptr<VMAP::WorldModel> worldModel = sWorldModelStore->AcquireModelInstance(
+            sWorld->GetDataPath() + "vmaps/", deck->name,
+            deck->isWmo ? VMAP::ModelFlags::MOD_WORLDSPAWN : VMAP::ModelFlags::MOD_M2);
+        if (!worldModel)
+        {
+            cache[displayId] = nullptr;
+            return nullptr;
+        }
+
+        std::vector<VMAP::GroupModel> groups;
+        worldModel->GetGroupModels(groups);
+
+        std::vector<DeckTriangle> walkable;
+        std::vector<DeckCluster> clusters;
+
+        for (VMAP::GroupModel& group : groups)
+        {
+            std::vector<G3D::Vector3> vertices;
+            std::vector<VMAP::MeshTriangle> triangles;
+            VMAP::WmoLiquid* liquid = nullptr;
+            group.GetMeshData(vertices, triangles, liquid);
+
+            for (VMAP::MeshTriangle const& triangle : triangles)
+            {
+                if (triangle.idx0 >= vertices.size() || triangle.idx1 >= vertices.size() ||
+                    triangle.idx2 >= vertices.size())
+                    continue;
+
+                G3D::Vector3 const& a = vertices[triangle.idx0];
+                G3D::Vector3 const& b = vertices[triangle.idx1];
+                G3D::Vector3 const& c = vertices[triangle.idx2];
+                G3D::Vector3 const normal = (b - a).cross(c - a);
+                float const length = normal.length();
+                if (length < 1e-6f)
+                    continue;
+
+                float const normalZ = normal.z / length;
+                if (normalZ < DECK_WALK_NORMAL_Z)
+                    continue;
+
+                float const area = 0.5f * length;
+                if (area < 0.05f)
+                    continue;
+
+                walkable.push_back({a, b, c});
+
+                float const z = (a.z + b.z + c.z) / 3.0f;
+                float const x = (a.x + b.x + c.x) / 3.0f;
+                float const y = (a.y + b.y + c.y) / 3.0f;
+
+                DeckCluster* cluster = nullptr;
+                for (DeckCluster& candidate : clusters)
+                {
+                    if (std::fabs(candidate.z - z) <= 1.2f)
+                    {
+                        cluster = &candidate;
+                        break;
+                    }
+                }
+
+                if (!cluster)
+                {
+                    clusters.push_back({z, 0.0f, 0.0f, 0.0f, 0.0f});
+                    cluster = &clusters.back();
+                }
+
+                cluster->area += area;
+                cluster->sx += x * area;
+                cluster->sy += y * area;
+                cluster->sz += z * area;
+            }
+        }
+
+        if (walkable.empty() || clusters.empty())
+        {
+            cache[displayId] = nullptr;
+            return nullptr;
+        }
+
+        float maxArea = 0.0f;
+        for (DeckCluster const& cluster : clusters)
+            maxArea = std::max(maxArea, cluster.area);
+
+        DeckCluster const* floorCluster = nullptr;
+        for (DeckCluster const& cluster : clusters)
+        {
+            if (cluster.area < maxArea * 0.25f || cluster.area < DECK_MIN_CLUSTER_AREA)
+                continue;
+
+            if (!floorCluster || cluster.z < floorCluster->z)
+                floorCluster = &cluster;
+        }
+
+        if (!floorCluster)
+        {
+            cache[displayId] = nullptr;
+            return nullptr;
+        }
+
+        deck->floor = G3D::Vector3(floorCluster->sx / floorCluster->area,
+                                   floorCluster->sy / floorCluster->area,
+                                   floorCluster->sz / floorCluster->area);
+
+        // Rasterise the walkable surfaces in model space.
+        for (DeckTriangle const& triangle : walkable)
+        {
+            float const minX = std::min({triangle.a.x, triangle.b.x, triangle.c.x});
+            float const maxX = std::max({triangle.a.x, triangle.b.x, triangle.c.x});
+            float const minY = std::min({triangle.a.y, triangle.b.y, triangle.c.y});
+            float const maxY = std::max({triangle.a.y, triangle.b.y, triangle.c.y});
+
+            int32 const i0 = static_cast<int32>(std::floor(minX / DECK_RASTER_STEP)) - 1;
+            int32 const i1 = static_cast<int32>(std::ceil(maxX / DECK_RASTER_STEP)) + 1;
+            int32 const j0 = static_cast<int32>(std::floor(minY / DECK_RASTER_STEP)) - 1;
+            int32 const j1 = static_cast<int32>(std::ceil(maxY / DECK_RASTER_STEP)) + 1;
+
+            for (int32 i = i0; i <= i1; ++i)
+            {
+                float const px = (i + 0.5f) * DECK_RASTER_STEP;
+                for (int32 j = j0; j <= j1; ++j)
+                {
+                    float const py = (j + 0.5f) * DECK_RASTER_STEP;
+                    float const d = (triangle.b.y - triangle.c.y) * (triangle.a.x - triangle.c.x) +
+                                    (triangle.c.x - triangle.b.x) * (triangle.a.y - triangle.c.y);
+                    if (std::fabs(d) < 1e-9f)
+                        continue;
+
+                    float const wa = ((triangle.b.y - triangle.c.y) * (px - triangle.c.x) +
+                                      (triangle.c.x - triangle.b.x) * (py - triangle.c.y)) / d;
+                    float const wb = ((triangle.c.y - triangle.a.y) * (px - triangle.c.x) +
+                                      (triangle.a.x - triangle.c.x) * (py - triangle.c.y)) / d;
+                    float const wc = 1.0f - wa - wb;
+                    if (wa < -1e-6f || wb < -1e-6f || wc < -1e-6f)
+                        continue;
+
+                    float const z = wa * triangle.a.z + wb * triangle.b.z + wc * triangle.c.z;
+                    deck->layers[{i, j}].push_back(z);
+                }
+            }
+        }
+
+        for (auto& entry : deck->layers)
+        {
+            std::vector<float>& layers = entry.second;
+            std::sort(layers.begin(), layers.end());
+            std::vector<float> merged;
+            for (float const z : layers)
+            {
+                if (merged.empty() || std::fabs(z - merged.back()) > 0.12f)
+                    merged.push_back(z);
+            }
+            layers = std::move(merged);
+        }
+
+        deck->valid = true;
+        cache[displayId] = deck;
+        return deck;
+    }
+
+    bool IsInsideDeckModel(TransportDeck const& deck, float lx, float ly)
+    {
+        return lx >= deck.boundsLo.x - DECK_MODEL_MARGIN && lx <= deck.boundsHi.x + DECK_MODEL_MARGIN &&
+               ly >= deck.boundsLo.y - DECK_MODEL_MARGIN && ly <= deck.boundsHi.y + DECK_MODEL_MARGIN;
+    }
+
+    std::vector<DeckDock> FindTransportDocks(uint32 displayId, WorldPosition const& origin)
+    {
+        std::vector<DeckDock> docks;
+        std::shared_ptr<TransportDeck const> deck = GetTransportDeck(displayId);
+        if (!deck)
+            return docks;
+
+        WorldPosition originCopy = origin;
+        Map* map = originCopy.getMap();
+        if (!map)
+            return docks;
+
+        // A separate query: the map's query is shared with pathfinding map threads.
+        dtNavMesh const* navMesh = map->GetMapCollisionData().GetMMapData().GetNavMesh();
+        dtNavMeshQuery navQuery;
+        bool const useMmap = navMesh && dtStatusSucceed(navQuery.init(navMesh, 1024));
+        dtQueryFilter mmapFilter;
+        mmapFilter.setIncludeFlags(NAV_GROUND | NAV_GROUND_STEEP);
+
+        float const o = origin.GetOrientation();
+        float const ox = origin.GetPositionX();
+        float const oy = origin.GetPositionY();
+        float const deckWorld = origin.GetPositionZ() + deck->floor.z;
+
+        std::vector<std::pair<int32, int32>> boundary;
+        std::vector<float> boundaryZ;
+        for (auto const& [key, layers] : deck->layers)
+        {
+            for (float const z : layers)
+            {
+                if (std::fabs(z - deck->floor.z) > DECK_SURFACE_WINDOW)
+                    continue;
+
+                bool edge = false;
+                std::array<std::pair<int32, int32>, 4> const neighbours = {{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
+                for (auto const& offset : neighbours)
+                {
+                    auto const neighbour = deck->layers.find({key.first + offset.first, key.second + offset.second});
+                    if (neighbour == deck->layers.end())
+                    {
+                        edge = true;
+                        break;
+                    }
+
+                    bool sameSurface = false;
+                    for (float const nz : neighbour->second)
+                    {
+                        if (std::fabs(nz - z) <= DECK_STEP_HEIGHT)
+                        {
+                            sameSurface = true;
+                            break;
+                        }
+                    }
+
+                    if (!sameSurface)
+                    {
+                        edge = true;
+                        break;
+                    }
+                }
+
+                if (!edge)
+                    continue;
+
+                boundary.push_back(key);
+                boundaryZ.push_back(z);
+            }
+        }
+
+        std::vector<DeckContact> contacts;
+        std::set<std::tuple<int32, int32, int32>> seen;
+
+        for (size_t index = 0; index < boundary.size(); ++index)
+        {
+            int32 const i = boundary[index].first;
+            int32 const j = boundary[index].second;
+            float const z = boundaryZ[index];
+            float const lx = (i + 0.5f) * DECK_RASTER_STEP;
+            float const ly = (j + 0.5f) * DECK_RASTER_STEP;
+            float const length = std::sqrt(lx * lx + ly * ly);
+            if (length < 0.01f)
+                continue;
+
+            for (float const distance : {0.7f, 1.3f, 1.9f, DECK_PROBE_REACH})
+            {
+                bool hit = false;
+                for (float const spread : {0.0f, 0.5f, -0.5f})
+                {
+                    float const angle = std::atan2(ly, lx) + spread;
+                    float const plx = lx + std::cos(angle) * distance;
+                    float const ply = ly + std::sin(angle) * distance;
+
+                    int32 const gi = static_cast<int32>(std::floor(plx / DECK_RASTER_STEP));
+                    int32 const gj = static_cast<int32>(std::floor(ply / DECK_RASTER_STEP));
+                    auto const layerCell = deck->layers.find({gi, gj});
+                    if (layerCell != deck->layers.end())
+                    {
+                        bool sameSurface = false;
+                        for (float const nz : layerCell->second)
+                        {
+                            if (std::fabs(nz - z) <= DECK_STEP_HEIGHT)
+                            {
+                                sameSurface = true;
+                                break;
+                            }
+                        }
+
+                        if (sameSurface)
+                            continue;
+                    }
+
+                    float wx = 0.0f;
+                    float wy = 0.0f;
+                    RotateLocalToWorld(plx, ply, o, ox, oy, wx, wy);
+
+                    float h = map->GetHeight(wx, wy, deckWorld + 2.0f, true, 6.0f);
+                    if (h <= INVALID_HEIGHT)
+                        continue;
+
+                    float const dz = h - deckWorld;
+                    if (dz < -DECK_FLUSH_DOWN || dz > DECK_FLUSH_UP)
+                        continue;
+
+                    // The grid terrain under the model is not a dock. A real ramp can
+                    // also be terrain, but that ramp is outside the model footprint.
+                    float const grid = map->GetGridHeight(wx, wy);
+                    if (grid > INVALID_HEIGHT && std::fabs(h - grid) <= DECK_GRID_SNAP &&
+                        IsInsideDeckModel(*deck, plx, ply))
+                        continue;
+
+                    if (useMmap)
+                    {
+                        float const center[3] = {wy, h, wx};
+                        float const extents[3] = {2.0f, 4.0f, 2.0f};
+                        float closest[3] = {0.0f, 0.0f, 0.0f};
+                        dtPolyRef poly = INVALID_POLYREF;
+                        if (dtStatusFailed(navQuery.findNearestPoly(center, extents, &mmapFilter, &poly, closest)) ||
+                            poly == INVALID_POLYREF || std::fabs(closest[1] - h) > 1.2f)
+                            continue;
+
+                        // The contact can sit on a lip or rail beside the walkable ramp. Snap
+                        // the dock to the closest navmesh surface, then move it toward the poly
+                        // centre so a bot capsule does not overhang the walkway edge.
+                        wx = closest[2];
+                        wy = closest[0];
+                        h = closest[1];
+
+                        dtMeshTile const* tile = nullptr;
+                        dtPoly const* polyData = nullptr;
+                        if (dtStatusSucceed(navMesh->getTileAndPolyByRef(poly, &tile, &polyData)) && tile &&
+                            polyData && polyData->vertCount > 0)
+                        {
+                            float cx = 0.0f;
+                            float cy = 0.0f;
+                            float cz = 0.0f;
+                            for (uint8 v = 0; v < polyData->vertCount; ++v)
+                            {
+                                float const* vertex = &tile->verts[polyData->verts[v] * 3];
+                                cx += vertex[0];
+                                cy += vertex[1];
+                                cz += vertex[2];
+                            }
+
+                            float const inverse = 1.0f / static_cast<float>(polyData->vertCount);
+                            float const dx = cz * inverse - closest[2];
+                            float const dy = cx * inverse - closest[0];
+                            float const len = std::sqrt(dx * dx + dy * dy);
+                            if (len > 0.5f)
+                            {
+                                float const push = std::min(2.0f, len * 0.5f);
+                                float const px = closest[2] + dx / len * push;
+                                float const py = closest[0] + dy / len * push;
+                                float const ph = map->GetHeight(px, py, h + 2.0f, true, 4.0f);
+                                if (ph > INVALID_HEIGHT && std::fabs(ph - h) <= 1.0f)
+                                {
+                                    wx = px;
+                                    wy = py;
+                                    h = ph;
+                                }
+                            }
+                        }
+                    }
+
+                    std::tuple<int32, int32, int32> const key{
+                        static_cast<int32>(std::lround(wx * 10.0f)),
+                        static_cast<int32>(std::lround(wy * 10.0f)),
+                        static_cast<int32>(std::lround(h * 10.0f))};
+                    if (!seen.insert(key).second)
+                        continue;
+
+                    contacts.push_back({i, j, plx, ply, wx, wy, h});
+                    hit = true;
+                    break;
+                }
+
+                if (hit)
+                    break;
+            }
+        }
+
+        if (contacts.empty())
+            return docks;
+
+        std::map<std::pair<int32, int32>, DeckContact> byCell;
+        for (DeckContact const& contact : contacts)
+            byCell[{contact.i, contact.j}] = contact;
+
+        std::set<std::pair<int32, int32>> visited;
+        std::map<std::string, DeckDock> bestBySide;
+
+        for (auto const& entry : byCell)
+        {
+            std::pair<int32, int32> const cell = entry.first;
+            if (visited.count(cell))
+                continue;
+
+            std::vector<DeckContact> patch;
+            std::queue<std::pair<int32, int32>> queue;
+            queue.push(cell);
+            visited.insert(cell);
+
+            while (!queue.empty())
+            {
+                std::pair<int32, int32> const current = queue.front();
+                queue.pop();
+
+                auto const found = byCell.find(current);
+                if (found != byCell.end())
+                    patch.push_back(found->second);
+
+                for (int32 di = -1; di <= 1; ++di)
+                {
+                    for (int32 dj = -1; dj <= 1; ++dj)
+                    {
+                        std::pair<int32, int32> const next{current.first + di, current.second + dj};
+                        if (byCell.count(next) && !visited.count(next))
+                        {
+                            visited.insert(next);
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+
+            if (patch.empty())
+                continue;
+
+            float cx = 0.0f;
+            float cy = 0.0f;
+            float cz = 0.0f;
+            DeckContact const* outer = nullptr;
+            for (DeckContact const& contact : patch)
+            {
+                cx += contact.px;
+                cy += contact.py;
+                cz += contact.wz;
+
+                float const contactRadius = std::sqrt(contact.px * contact.px + contact.py * contact.py);
+                if (!outer || contactRadius > std::sqrt(outer->px * outer->px + outer->py * outer->py))
+                    outer = &contact;
+            }
+
+            if (!outer)
+                continue;
+
+            float const count = static_cast<float>(patch.size());
+            cx /= count;
+            cy /= count;
+            cz /= count;
+
+            float const radius = std::sqrt(cx * cx + cy * cy);
+            if (radius < 0.01f)
+                continue;
+
+            float ux = cx / radius;
+            float uy = cy / radius;
+            float previous = cz;
+            int32 steps = 0;
+
+            std::vector<float> const outward{1.5f, 3.5f, 5.5f, 7.5f};
+            for (size_t step = 0; step < outward.size(); ++step)
+            {
+                float wx = 0.0f;
+                float wy = 0.0f;
+                RotateLocalToWorld(cx + ux * outward[step], cy + uy * outward[step], o, ox, oy, wx, wy);
+
+                float const h = map->GetHeight(wx, wy, previous + 2.0f, true, 6.0f);
+                float const limit = step == 0 ? DECK_MAX_EDGE_STEP : DECK_MAX_SLOPE_STEP;
+                if (h <= INVALID_HEIGHT || std::fabs(h - previous) > limit)
+                    break;
+
+                previous = h;
+                ++steps;
+            }
+
+            if (steps < 2)
+                continue;
+
+            float const outerRadius = std::sqrt(outer->px * outer->px + outer->py * outer->py);
+            std::string const side = DeckSide(outer->px, outer->py);
+            DeckDock& best = bestBySide[side];
+            if (best.radius <= 0.0f || outerRadius > best.radius)
+            {
+                best.pos = WorldPosition(origin.GetMapId(), outer->wx, outer->wy, outer->wz, origin.GetOrientation());
+                best.side = side;
+                best.score = static_cast<float>(steps) +
+                             std::min(count * DECK_RASTER_STEP * DECK_RASTER_STEP, 8.0f) / 8.0f;
+                best.radius = outerRadius;
+            }
+        }
+
+        for (auto const& entry : bestBySide)
+            docks.push_back(entry.second);
+
+        std::sort(docks.begin(), docks.end(), [](DeckDock const& left, DeckDock const& right)
+        {
+            if (left.score != right.score)
+                return left.score > right.score;
+
+            return left.radius > right.radius;
+        });
+
+        return docks;
+    }
+
+    bool GetTransportFloorZ(uint32 displayId, float& out)
+    {
+        std::shared_ptr<TransportDeck const> deck = GetTransportDeck(displayId);
+        if (!deck)
+            return false;
+
+        out = deck->floor.z;
+        return true;
+    }
+
+    bool GetTransportFloor(uint32 displayId, WorldPosition const& origin, WorldPosition& out)
+    {
+        std::shared_ptr<TransportDeck const> deck = GetTransportDeck(displayId);
+        if (!deck)
+            return false;
+
+        float const o = origin.GetOrientation();
+        out = WorldPosition(origin.GetMapId(),
+                            origin.GetPositionX() + std::cos(o) * deck->floor.x - std::sin(o) * deck->floor.y,
+                            origin.GetPositionY() + std::sin(o) * deck->floor.x + std::cos(o) * deck->floor.y,
+                            origin.GetPositionZ() + deck->floor.z, o);
+        return true;
+    }
 
     // A travel walk probe must stay near the vertical band of its two ends. A path that
     // drops into the void, jumps to another floor, or climbs a near-vertical cliff is not
@@ -1560,6 +2188,15 @@ TravelPath TravelNodeRoute::BuildPath(std::vector<WorldPosition> pathToStart, st
 
     if (!pathToStart.empty())  // From start position to start of path.
         travelPath.addPath(pathToStart, PathNodeType::NODE_PREPATH);
+    else if (nodes.size() >= 2)
+    {
+        // The bot already stands at the first node. The link that steps from a lift's dock to its
+        // car carries no waypoints, so without this point the path would start at the car centre
+        // and the executor would never wait at the dock entry for the platform.
+        TravelNodePath* firstPath = nodes[0]->hasPathTo(nodes[1]) ? nodes[0]->getPathTo(nodes[1]) : nullptr;
+        if (firstPath && firstPath->getPathType() == TravelNodePathType::transport)
+            travelPath.addPoint(*nodes[0]->getPosition(), PathNodeType::NODE_NODE);
+    }
 
     TravelNode* prevNode = nullptr;
     for (auto& node : nodes)
@@ -2146,9 +2783,21 @@ TravelPath TravelNodeMap::GetFullPath(WorldPosition botPos,
         constexpr float MAX_CANDIDATE_Z = 80.0f;
         std::vector<TravelNode*> candidates;
         for (TravelNode* n : _nodes)
-            if (n && n->getPosition()->GetMapId() == pos.GetMapId() &&
-                std::fabs(n->getPosition()->GetPositionZ() - pos.GetPositionZ()) <= MAX_CANDIDATE_Z)
-                candidates.push_back(n);
+        {
+            if (!n || n->getPosition()->GetMapId() != pos.GetMapId() ||
+                std::fabs(n->getPosition()->GetPositionZ() - pos.GetPositionZ()) > MAX_CANDIDATE_Z)
+                continue;
+
+            // A lift/transport car node is not a walkable start or end. If it wins the nearest
+            // candidate, the bot walks to the car's x/y on the terrain below the platform and
+            // holds there. Use the dock/entry node (transport link object 0) instead, unless the
+            // bot is actually riding that transport.
+            uint32 const transportId = n->getTransportId();
+            if (transportId && transportId != transportEntry)
+                continue;
+
+            candidates.push_back(n);
+        }
         if (candidates.empty())
             return {};
         uint32 const n = std::min<uint32>(K, (uint32)candidates.size());
@@ -2575,29 +3224,34 @@ bool TravelNodeMap::FindPierWaitPoint(Map* map, WorldPosition stop, WorldPositio
     return false;
 }
 
-void TravelNodeMap::makeDockNode(TravelNode* node, WorldPosition exitPos, std::string const dockName)
+void TravelNodeMap::makeDockNode(TravelNode* node, WorldPosition exitPos, std::string const dockName,
+                                 [[maybe_unused]] uint32 entry, bool exactHeight)
 {
     WorldPosition const deckPos = exitPos;
 
     // Put the exit position on the sampled ground height. If the ground height is not
-    // available, use the raw offset position.
+    // available, use the raw offset position. A detected dock already carries the exact
+    // static height, so keep it.
     if (Map* map = exitPos.getMap())
     {
         // The generation at boot runs before these grids load. Without terrain, the height
         // sample fails, and the water check below gives an incorrect result.
         map->EnsureGridCreated(Acore::ComputeGridCoord(exitPos.GetPositionX(), exitPos.GetPositionY()));
 
-        float const gh = map->GetHeight(exitPos.GetPositionX(), exitPos.GetPositionY(),
-                                        exitPos.GetPositionZ() + 5.0f, true, 50.0f);
-        if (gh > INVALID_HEIGHT)
-            exitPos.setZ(gh);
+        if (!exactHeight)
+        {
+            float const gh = map->GetHeight(exitPos.GetPositionX(), exitPos.GetPositionY(),
+                                            exitPos.GetPositionZ() + 5.0f, true, 50.0f);
+            if (gh > INVALID_HEIGHT)
+                exitPos.setZ(gh);
 
-        // Ship stops are in the middle of the harbor, so the point on the ground is the sea floor. Thus
-        // wait on the pier. A stop with no pier in the boarding range keeps the position on the ground.
-        if (exitPos.isInWater())
-            FindPierWaitPoint(map, *node->getPosition(), exitPos);
-        else if (dockName == "dock" && deckPos.GetPositionZ() - exitPos.GetPositionZ() > 5.0f)
-            FindPierWaitPoint(map, deckPos, exitPos);
+            // Ship stops are in the middle of the harbor, so the point on the ground is the sea floor.
+            // Thus wait on the pier. A stop with no pier in the boarding range keeps the ground position.
+            if (exitPos.isInWater())
+                FindPierWaitPoint(map, *node->getPosition(), exitPos);
+            else if (dockName == "dock" && deckPos.GetPositionZ() - exitPos.GetPositionZ() > 5.0f)
+                FindPierWaitPoint(map, deckPos, exitPos);
+        }
     }
 
     // A manually placed node with the name "<ship node name><dockName>" in 75y replaces the
@@ -2608,6 +3262,9 @@ void TravelNodeMap::makeDockNode(TravelNode* node, WorldPosition exitPos, std::s
     std::vector<TravelNode*> curated;
     for (TravelNode* n : _nodes)
     {
+        if (exactHeight)
+            break;
+
         if (!n || n == node || n->getName() != curatedName)
             continue;
         WorldPosition* const pos = n->getPosition();
@@ -2710,18 +3367,11 @@ void TravelNodeMap::makeDockNode(TravelNode* node, WorldPosition exitPos, std::s
     node->setLinked(true);
 }
 
-WorldPosition TravelNodeMap::GetLiftFloor(uint32 entry, WorldPosition const& origin)
+WorldPosition TravelNodeMap::GetLiftFloor(uint32 displayId, WorldPosition const& origin)
 {
-    for (LiftFloorOffset const& offset : LIFT_FLOOR_OFFSETS)
-    {
-        if (offset.entry != entry)
-            continue;
-
-        float const o = origin.GetOrientation();
-        return WorldPosition(origin.GetMapId(), origin.GetPositionX() + std::cos(o) * offset.x - std::sin(o) * offset.y,
-                             origin.GetPositionY() + std::sin(o) * offset.x + std::cos(o) * offset.y,
-                             origin.GetPositionZ() + offset.z, o);
-    }
+    WorldPosition floor;
+    if (GetTransportFloor(displayId, origin, floor))
+        return floor;
 
     return origin;
 }
@@ -2794,7 +3444,7 @@ void TravelNodeMap::generateTransportNodes()
                     float const dy = std::sin(o) * p->X + std::cos(o) * p->Y;
 
                     WorldPosition pos = GetLiftFloor(
-                        entry, WorldPosition(basePos.GetMapId(), basePos.GetPositionX() + dx,
+                        data->displayId, WorldPosition(basePos.GetMapId(), basePos.GetPositionX() + dx,
                                              basePos.GetPositionY() + dy, basePos.GetPositionZ() + p->Z, o));
 
                     if (prevNode)
@@ -2807,16 +3457,23 @@ void TravelNodeMap::generateTransportNodes()
                         TravelNode* node =
                             TravelNodeMap::instance().addNode(pos, data->name, true, true, true, entry);
 
-                        WorldPosition exitPos = pos;
-
-                        if (data->displayId == DISPLAY_ID_SUBWAY)
-                            exitPos.setZ(exitPos.GetPositionZ() - 10.0f);
-                        if (data->displayId == DISPLAY_ID_VATOR)
-                            exitPos.setZ(exitPos.GetPositionZ() - 1.25f);
-                        if (data->displayId == DISPLAY_ID_UNDERVATOR)
-                            exitPos.setZ(exitPos.GetPositionZ() - 0.46f);
-
-                        makeDockNode(node, exitPos, "entry");
+                        WorldPosition const stopOrigin(basePos.GetMapId(), basePos.GetPositionX() + dx,
+                                                       basePos.GetPositionY() + dy,
+                                                       basePos.GetPositionZ() + p->Z, o);
+                        std::vector<DeckDock> const docks = FindTransportDocks(data->displayId, stopOrigin);
+                        if (!docks.empty())
+                        {
+                            for (size_t index = 0; index < docks.size(); ++index)
+                            {
+                                std::string const dockName =
+                                    index == 0 ? "entry" : "entry_" + docks[index].side;
+                                makeDockNode(node, docks[index].pos, dockName, entry, true);
+                            }
+                        }
+                        else
+                        {
+                            makeDockNode(node, pos, "entry", entry);
+                        }
 
                         if (!prevNode)
                         {
@@ -2871,15 +3528,11 @@ void TravelNodeMap::generateTransportNodes()
                     TravelNode* node = TravelNodeMap::instance().addNode(pos, data->name, true, true, true, entry);
 
                     WorldPosition exitPos = pos;
+                    float floorZ = 0.0f;
+                    if (GetTransportFloorZ(data->displayId, floorZ))
+                        exitPos.setZ(exitPos.GetPositionZ() + floorZ);
 
-                    if (data->displayId == DISPLAY_ID_BOAT)
-                        exitPos.setZ(exitPos.GetPositionZ() + 6.0f);
-                    else if (data->displayId == DISPLAY_ID_ZEPPELIN)
-                        exitPos.setZ(exitPos.GetPositionZ() - 17.0f);
-                    else if (data->displayId == DISPLAY_ID_MOONSPRAY)
-                        exitPos.setZ(exitPos.GetPositionZ() + 4.88f);
-
-                    makeDockNode(node, exitPos, "dock");
+                    makeDockNode(node, exitPos, "dock", entry);
 
                     if (!prevNode)
                     {

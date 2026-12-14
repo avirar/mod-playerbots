@@ -46,6 +46,10 @@ public:
         lastCompletedTransportEntry = other.lastCompletedTransportEntry;
         rideBoardedAt = other.rideBoardedAt;
         rideSettled = other.rideSettled;
+        antiGlidePos = other.antiGlidePos;
+        antiGlideMs = other.antiGlideMs;
+        antiGlideStrikes = other.antiGlideStrikes;
+        antiGlideCooldownMs = other.antiGlideCooldownMs;
         return *this;
     };
 
@@ -83,6 +87,14 @@ public:
     WorldPosition rideBoardedAt;
     bool rideSettled{false};
     time_t flightRefusedUntil{0};
+
+    // Glitch-flight guard: a real lift, boat, zeppelin or taxi is excluded by the transport and
+    // flight checks. A bot that climbs much faster than a jump without one is on a bad beeline,
+    // so the detector stops it and clears the path for a new resolve.
+    WorldPosition antiGlidePos;
+    uint32 antiGlideMs{0};
+    uint8 antiGlideStrikes{0};
+    uint32 antiGlideCooldownMs{0};
 };
 
 class LastMovementValue : public ManualSetValue<LastMovement&>

@@ -29,6 +29,7 @@
 #include "FleeManager.h"
 #include "GameObject.h"
 #include "GameObjectModel.h"
+#include "GoTravelValue.h"
 #include "LastMovementValue.h"
 #include "LootObjectStack.h"
 #include "Map.h"
@@ -66,6 +67,7 @@ constexpr float TRANSPORT_BOARD_DISTANCE = 35.0f;
 
 constexpr float TRANSPORT_DECK_INSET = 4.0f;
 constexpr float TRANSPORT_STEP_ACROSS = 12.0f;
+constexpr float LIFT_LANDING_DETACH_DISTANCE = 4.0f;
 constexpr float BOARDING_STOP_RADIUS = 50.0f;
 constexpr float RIDE_SPOT_MIN_DEPTH = 0.2f;
 constexpr float RIDE_SPOT_MAX_DEPTH = 0.7f;
@@ -89,6 +91,52 @@ bool IsTravelTransport(Unit* unit, Transport* transport)
     return transport && transport->IsMotionTransport() && unit->GetMap() && !unit->GetMap()->Instanceable();
 }
 
+// The "keep moving on the cached path" early return must not hide a lift, portal, area trigger
+// or flight master that the bot is about to reach. Otherwise the bot walks through the special
+// point (for example off the Great Lift platform) because the transport handler never runs.
+bool HasNearSpecialMovement(TravelPath const& path, WorldPosition pos, float range)
+{
+    for (PathNodePoint const& p : path.GetPathRef())
+    {
+        if (p.point.GetMapId() != pos.GetMapId())
+            continue;
+
+        switch (p.type)
+        {
+            case PathNodeType::NODE_TRANSPORT:
+            case PathNodeType::NODE_STATIC_PORTAL:
+            case PathNodeType::NODE_AREA_TRIGGER:
+            case PathNodeType::NODE_FLIGHTPATH:
+                break;
+            default:
+                continue;
+        }
+
+        if (pos.distance(p.point) <= range)
+            return true;
+    }
+
+    return false;
+}
+
+// A direct mesh probe can climb a cliff, a WMO or a lift shaft when the destination is close
+// but on another level. A segment that rises or falls more than 5y at a slope above 1.5 is not
+// a walk; let the travel graph (with its lifts) handle that trip instead.
+bool ProbeClimbsWall(std::vector<WorldPosition> const& path)
+{
+    for (size_t i = 1; i < path.size(); ++i)
+    {
+        float const dx = path[i].GetPositionX() - path[i - 1].GetPositionX();
+        float const dy = path[i].GetPositionY() - path[i - 1].GetPositionY();
+        float const dz = path[i].GetPositionZ() - path[i - 1].GetPositionZ();
+        float const hd = std::sqrt(dx * dx + dy * dy);
+        if (std::fabs(dz) > 5.0f && std::fabs(dz) > hd * 1.5f)
+            return true;
+    }
+
+    return false;
+}
+
 bool GetHullHeight(Transport* transport, float x, float y, float refZ, float band, float& outZ)
 {
     if (!transport->m_model)
@@ -108,7 +156,7 @@ bool FindLiftExit(Transport* lift, WorldPosition const& landing, float deckZ, Po
     constexpr float LIFT_EXIT_MARGIN = 2.0f;
     constexpr float LIFT_EXIT_MAX = 20.0f;
 
-    WorldPosition const liftFloor = TravelNodeMap::GetLiftFloor(lift->GetEntry(), WorldPosition(lift));
+    WorldPosition const liftFloor = TravelNodeMap::GetLiftFloor(lift->GetDisplayId(), WorldPosition(lift));
     float const cx = liftFloor.GetPositionX();
     float const cy = liftFloor.GetPositionY();
     float const dx = landing.GetPositionX() - cx;
@@ -133,6 +181,70 @@ bool FindLiftExit(Transport* lift, WorldPosition const& landing, float deckZ, Po
     return false;
 }
 
+// A multi-stop lift continues from an intermediate stop to the next one. If the route's landing
+// at this stop is followed by another transport node of the same lift, stay on the car; only
+// leave at the final landing.
+bool PathContinuesOnSameLift(TravelPath const& path, WorldPosition liftPos, uint32 entry, WorldPosition botPos)
+{
+    std::vector<PathNodePoint> const& points = path.GetPathRef();
+    float const destinationZ = points.back().point.GetPositionZ();
+
+    // The current stop is the car node nearest the bot. Then the next transport node in the
+    // path order decides: same car/entry means the route continues on this lift (the 3-stop
+    // car has a node at every stop), so stay through the intermediate stop.
+    int current = -1;
+    float best = 30.0f * 30.0f;
+    for (int i = 0; i < static_cast<int>(points.size()); ++i)
+    {
+        if (points[i].type != PathNodeType::NODE_TRANSPORT || points[i].entry != entry)
+            continue;
+
+        float const dist = botPos.distance(points[i].point);
+        if (dist < best)
+        {
+            best = dist;
+            current = i;
+        }
+    }
+
+    if (current < 0)
+        return false;
+
+    for (int i = current + 1; i < static_cast<int>(points.size()); ++i)
+    {
+        if (points[i].type == PathNodeType::NODE_TRANSPORT)
+        {
+            if (points[i].entry != entry)
+                return false;
+
+            // The animation link has many points on the way to the next floor. Only a
+            // point at another floor is the next stop; the rest of this ride is not.
+            if (std::fabs(points[i].point.GetPositionZ() - liftPos.GetPositionZ()) <= LIFT_STOP_HEIGHT)
+                continue;
+
+            // The next stop must be closer to the route's final height. A car that cycles
+            // back to the floor the bot already reached is not the next stop.
+            if (std::fabs(points[i].point.GetPositionZ() - destinationZ) >=
+                std::fabs(liftPos.GetPositionZ() - destinationZ))
+                return false;
+
+            return points[i].point.GetExactDist2d(liftPos.GetPositionX(), liftPos.GetPositionY()) <= 30.0f;
+        }
+
+        // A walk that leaves the platform ends the lift leg: the route disembarks here and walks
+        // away (for example Thunder Bluff bottom -> Mulgore). Only the dock points around the car
+        // are part of the intermediate-stop sequence.
+        if (points[i].isWalkable() &&
+            points[i].point.GetExactDist2d(liftPos.GetPositionX(), liftPos.GetPositionY()) > 30.0f)
+            return false;
+
+        if (!points[i].isWalkable())
+            return false;
+    }
+
+    return false;
+}
+
 WorldPosition GetLiftExitTarget(Transport* lift, TravelPath const& path, float deckZ, WorldPosition const& fallback)
 {
     bool rode = false;
@@ -150,7 +262,7 @@ WorldPosition GetLiftExitTarget(Transport* lift, TravelPath const& path, float d
         if (std::fabs(p.point.GetPositionZ() - deckZ) > LIFT_STOP_HEIGHT)
             return fallback;
 
-        float const dist = TravelNodeMap::GetLiftFloor(lift->GetEntry(), WorldPosition(lift))
+        float const dist = TravelNodeMap::GetLiftFloor(lift->GetDisplayId(), WorldPosition(lift))
                                .GetExactDist2d(p.point.GetPositionX(), p.point.GetPositionY());
         if (dist > TRANSPORT_BOARD_DISTANCE)
             return fallback;
@@ -163,7 +275,7 @@ WorldPosition GetLiftExitTarget(Transport* lift, TravelPath const& path, float d
 }
 
 bool FindDeckPoint(Transport* transport, float towardX, float towardY, float refZ, Position& out, float turn = 0.0f,
-                   float depth = 1.0f)
+                   float depth = 1.0f, float inset = TRANSPORT_DECK_INSET)
 {
     float const cx = transport->GetPositionX();
     float const cy = transport->GetPositionY();
@@ -189,7 +301,7 @@ bool FindDeckPoint(Transport* transport, float towardX, float towardY, float ref
     if (edge < 0.0f)
         return false;
 
-    float const d = std::max(0.0f, std::min(edge - TRANSPORT_DECK_INSET, edge * depth));
+    float const d = std::max(0.0f, std::min(edge - inset, edge * depth));
     float const x = cx + ux * d;
     float const y = cy + uy * d;
     float z;
@@ -761,8 +873,9 @@ bool MovementAction::IsTravelRide(Transport* transport)
     if (IsTravelTransport(bot, transport))
         return true;
 
-    return transport && transport->IsStaticTransport() &&
-           AI_VALUE(LastMovement&, "last movement").lastTransportEntry == transport->GetEntry();
+    // A static lift is a ride for as long as the bot is its passenger. The ride entry record
+    // can be cleared by a soft movement reset; it must not make the bot walk on the moving car.
+    return transport && transport->IsStaticTransport();
 }
 
 bool MovementAction::IsMovingAllowed()
@@ -782,6 +895,65 @@ bool MovementAction::Follow(Unit* target, float distance)
 // the state of its master). It sends an update only when a flag changed.
 void MovementAction::UpdateMovementState()
 {
+    // Glitch-flight guard. A lift, ship, zeppelin or taxi is excluded. A bot that climbs much
+    // faster than a jump without one is on a bad beeline (through a cliff, a WMO or a shaft),
+    // so stop it and clear the path for a new resolve. Two consecutive samples are required,
+    // and a teleport-sized jump is ignored.
+    if (botAI && bot->IsAlive())
+    {
+        LastMovement& lastMove = botAI->GetAiObjectContext()->GetValue<LastMovement&>("last movement")->Get();
+        uint32 const now = getMSTime();
+        if (lastMove.antiGlideCooldownMs && now < lastMove.antiGlideCooldownMs)
+        {
+            lastMove.antiGlidePos = WorldPosition(bot);
+            lastMove.antiGlideMs = now;
+            lastMove.antiGlideStrikes = 0;
+        }
+        else if (IsSet(lastMove.antiGlidePos) && lastMove.antiGlideMs && now > lastMove.antiGlideMs)
+        {
+            uint32 const dt = now - lastMove.antiGlideMs;
+            if (dt >= 200)
+            {
+                float const dz = bot->GetPositionZ() - lastMove.antiGlidePos.GetPositionZ();
+                float const climb = dz * 1000.0f / static_cast<float>(dt);
+                Transport* const transport = bot->GetTransport();
+                bool const onTransport =
+                    transport &&
+                    transport->GetExactDist2d(bot->GetPositionX(), bot->GetPositionY()) < 8.0f;
+                bool const carried =
+                    onTransport || bot->IsInFlight() || bot->HasUnitMovementFlag(MOVEMENTFLAG_FLYING);
+
+                if (!carried && climb > 12.0f && dz > 2.5f && dz < 40.0f)
+                    ++lastMove.antiGlideStrikes;
+                else
+                    lastMove.antiGlideStrikes = 0;
+
+                if (lastMove.antiGlideStrikes >= 2)
+                {
+                    LOG_INFO("playerbots",
+                             "[Glitch] {} climb {:.1f}y/s at ({:.1f},{:.1f},{:.1f}) transport={} -> stop and re-plan",
+                             bot->GetName(), climb, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
+                             transport ? transport->GetEntry() : 0);
+                    bot->StopMoving();
+                    lastMove.clear();
+                    lastMove.antiGlideCooldownMs = now + 2000;
+                    lastMove.antiGlidePos = WorldPosition(bot);
+                    lastMove.antiGlideMs = now;
+                }
+                else
+                {
+                    lastMove.antiGlidePos = WorldPosition(bot);
+                    lastMove.antiGlideMs = now;
+                }
+            }
+        }
+        else
+        {
+            lastMove.antiGlidePos = WorldPosition(bot);
+            lastMove.antiGlideMs = now;
+        }
+    }
+
     const bool isCurrentlyRestricted =  // rooted, feared, frozen, polymorphed, and so on
         bot->HasUnitState(UNIT_STATE_LOST_CONTROL) || bot->IsRooted() || bot->isFrozen() || bot->IsPolymorphed();
 
@@ -2850,9 +3022,16 @@ TravelPath MovementAction::ResolveMovePath(WorldPosition startPos, WorldPosition
 
     // Check if the bot must use the travel node system to arrive at the destination.
     // A long path goes to a different map or farther than sight. All other paths use an mmap probe.
+    // A close destination on another level is a lift/portal trip, not a walk up the wall. The
+    // direct mmap probe can be a straight beeline up a cliff or a lift shaft, so use the graph
+    // (which owns the lifts) whenever the level changes by more than 20y over a short distance.
+    bool const bigLevelChange =
+        std::fabs(startPos.GetPositionZ() - endPos.GetPositionZ()) > 20.0f && totalDistance < 300.0f;
+
     bool const needsLongPath =
         crossMap || // between maps
         totalDistance > sPlayerbotAIConfig.SightDistance || // farther than the pathfinding distance
+        bigLevelChange ||
         (startPos.GetMapId() == MAP_EBON_HOLD && // In Ebon Hold, with a large vertical distance.
          std::fabs(startPos.GetPositionZ() - endPos.GetPositionZ()) > 20.0f);
 
@@ -2877,8 +3056,15 @@ TravelPath MovementAction::ResolveMovePath(WorldPosition startPos, WorldPosition
     else if (!noMesh)
     {
         std::vector<WorldPosition> probe = startPos.getPathTo(endPos, bot);
-        if (probe.size() > 1)
+        if (probe.size() > 1 && !ProbeClimbsWall(probe))
             out.addPath(probe);
+        else if (!sTravelNodeMap.getNodes().empty() && !bot->InBattleground())
+        {
+            // The short probe is a cliff/WMO/lift-shaft climb. Use the graph so the lift
+            // route is considered instead of gliding up the wall.
+            out = sTravelNodeMap.GetFullPath(startPos, endPos, bot);
+            resolveMethod = "probe-graph";
+        }
     }
 
     if (ignoring)
@@ -2915,7 +3101,18 @@ TravelPath MovementAction::ResolveMovePath(WorldPosition startPos, WorldPosition
     // always has a move to dispatch.
     if (out.empty())
     {
-        // Beeline fallback when the path fails.
+        // A long beeline is not a path: the bot glides through terrain and
+        // obstacles to the destination. Only a short local step may be beelined;
+        // otherwise hold and let the travel action re-plan.
+        if (totalDistance > sPlayerbotAIConfig.ReactDistance)
+        {
+            if (logResolve)
+                LOG_INFO("playerbots", "[Resolve] {} no route to map{} ({:.0f},{:.0f},{:.0f}), holding (no far beeline)",
+                         bot->GetName(), endPos.GetMapId(), endPos.GetPositionX(), endPos.GetPositionY(),
+                         endPos.GetPositionZ());
+            return {};
+        }
+
         if (!usedGraph && !noMesh && totalDistance > sPlayerbotAIConfig.SightDistance)
             LOG_DEBUG("playerbots",
                       "[TravelGate] {} {} no path, beelining {:.0f}y: map {} "
@@ -2953,21 +3150,11 @@ void MovementAction::WaitForTransport()
 {
     LastMovement& lastMove = AI_VALUE(LastMovement&, "last movement");
 
+    // Do not clear lastTransportEntry here. A static lift can lose and restore the passenger
+    // link at a stop; keeping the entry lets IsTravelRide resume the ride. ClearRideState
+    // clears it when LeaveTransport completes the ride.
     lastMove.rideBoardedAt = WorldPosition();
     lastMove.rideSettled = false;
-
-    if (!lastMove.lastTransportEntry)
-        return;
-
-    // The bot is not on the recorded transport (or it is on a different one). Thus the ride is
-    // complete, and the record is cleared. Clear the record only when the ride is complete,
-    // because lastTransportEntry also enables the ejection guard of the UpdateAI auto-sync.
-    Transport* transport = bot->GetTransport();
-    if (!transport || transport->GetEntry() != lastMove.lastTransportEntry)
-    {
-        lastMove.lastCompletedTransportEntry = lastMove.lastTransportEntry;
-        lastMove.lastTransportEntry = 0;
-    }
 }
 
 // Does the special step at the path head (or immediately after it): use a portal GO, use an
@@ -3275,7 +3462,7 @@ bool MovementAction::HandleSpecialMovement(TravelPath& path)
 
 WorldPosition MovementAction::GetLiftFloor(Transport* lift)
 {
-    return TravelNodeMap::GetLiftFloor(lift->GetEntry(), WorldPosition(lift));
+    return TravelNodeMap::GetLiftFloor(lift->GetDisplayId(), WorldPosition(lift));
 }
 
 bool MovementAction::IsStandingOnTransport(Transport* transport, Unit* unit)
@@ -3548,6 +3735,8 @@ MovementAction::TransportStep MovementAction::BoardTransport(Transport* transpor
 
 MovementAction::TransportStep MovementAction::BoardLift(uint32 entry)
 {
+    // Counterbalanced cars have separate platforms. Board only the car named by the route at
+    // its own platform; crossing to the other car floats through the air and is not a ride.
     Transport* lift = nullptr;
     float liftDist = LIFT_SEARCH_DISTANCE;
     for (Transport* transport : bot->GetMap()->GetAllTransports())
@@ -3570,6 +3759,10 @@ MovementAction::TransportStep MovementAction::BoardLift(uint32 entry)
 
     if (IsStandingOnTransport(lift, bot))
     {
+        LOG_INFO("playerbots",
+                 "[BoardLift] {} AddPassenger entry={} floor=({:.1f},{:.1f},{:.1f}) origin=({:.1f},{:.1f},{:.1f})",
+                 bot->GetName(), lift->GetEntry(), liftFloor.GetPositionX(), liftFloor.GetPositionY(),
+                 liftFloor.GetPositionZ(), lift->GetPositionX(), lift->GetPositionY(), lift->GetPositionZ());
         lift->AddPassenger(bot, true);
         bot->StopMovingOnCurrentPos();
 
@@ -3577,7 +3770,9 @@ MovementAction::TransportStep MovementAction::BoardLift(uint32 entry)
             bot->TeleportTo(bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
                             bot->GetOrientation(), TELE_TO_NOT_LEAVE_TRANSPORT);
 
-        AI_VALUE(LastMovement&, "last movement").rideBoardedAt = WorldPosition(lift);
+        // Store the platform floor, not the lift model origin: the origin can be far
+        // from the deck (the Vault lift is 84y), and RideTransport compares the stop z to it.
+        AI_VALUE(LastMovement&, "last movement").rideBoardedAt = liftFloor;
         boardStepping = false;
         return TransportStep::Done;
     }
@@ -3600,9 +3795,13 @@ MovementAction::TransportStep MovementAction::BoardLift(uint32 entry)
     if (boardStepping && bot->isMoving())
         return TransportStep::Walking;
 
-    Position const centre(liftFloor.GetPositionX(), liftFloor.GetPositionY(), deckZ + 0.1f);
+    Position target(liftFloor.GetPositionX(), liftFloor.GetPositionY(), deckZ + 0.1f);
+    Position edge;
+    if (FindDeckPoint(lift, bot->GetPositionX(), bot->GetPositionY(), deckZ, edge, 0.0f, 0.95f, 0.7f))
+        target = edge;
+
     boardStepping = true;
-    WalkStraight(bot, centre);
+    WalkStraight(bot, target);
     return TransportStep::Walking;
 }
 
@@ -3611,12 +3810,23 @@ MovementAction::TransportStep MovementAction::LeaveTransport(Transport* transpor
     if (!transport || landing.GetMapId() != bot->GetMapId())
         return TransportStep::NotReady;
 
-    if (GetLiftFloor(transport).GetExactDist2d(landing.GetPositionX(), landing.GetPositionY()) >
-        TRANSPORT_BOARD_DISTANCE)
+    WorldPosition const liftFloor = GetLiftFloor(transport);
+    float const landingDist2d = liftFloor.GetExactDist2d(landing.GetPositionX(), landing.GetPositionY());
+    LOG_INFO("playerbots",
+             "[LeaveTransport] {} landing=({:.1f},{:.1f},{:.1f}) map={} botMap={} floor=({:.1f},{:.1f},{:.1f}) "
+             "dist2d={:.1f} botZ={:.2f} landingZ={:.2f}",
+             bot->GetName(), landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ(),
+             landing.GetMapId(), bot->GetMapId(), liftFloor.GetPositionX(), liftFloor.GetPositionY(),
+             liftFloor.GetPositionZ(), landingDist2d, bot->GetPositionZ(), landing.GetPositionZ());
+
+    if (landingDist2d > TRANSPORT_BOARD_DISTANCE)
         return TransportStep::NotReady;
 
     auto detach = [this, transport]([[maybe_unused]] char const* why)
     {
+        LOG_INFO("playerbots", "[LeaveTransport] {} detach entry={} reason={} pos=({:.1f},{:.1f},{:.1f})",
+                 bot->GetName(), transport->GetEntry(), why, bot->GetPositionX(), bot->GetPositionY(),
+                 bot->GetPositionZ());
         transport->RemovePassenger(bot, true);
         bot->StopMovingOnCurrentPos();
 
@@ -3633,20 +3843,30 @@ MovementAction::TransportStep MovementAction::LeaveTransport(Transport* transpor
 
     if (transport->IsStaticTransport())
     {
+        // A bot that reached the landing is off the deck but still moving; detach it before
+        // the lift carries it away. Away from the landing, walk the exit first.
+        if (!onDeck && bot->GetExactDist2d(landing.GetPositionX(), landing.GetPositionY()) <=
+                            LIFT_LANDING_DETACH_DISTANCE &&
+            std::fabs(bot->GetPositionZ() - landing.GetPositionZ()) <= LIFT_STOP_HEIGHT)
+            return detach("off the lift");
+
         if (moving)
             return TransportStep::Walking;
 
-        if (!onDeck)
-            return detach("off the lift");
-
-        if (!stopped)
+        // The static transport's server-side z is its spawn; the passenger carries the
+        // animated deck z. Compare the bot's deck height with the landing.
+        bool const atLandingFloor = std::fabs(bot->GetPositionZ() - landing.GetPositionZ()) <= 3.0f;
+        LOG_INFO("playerbots", "[LeaveTransport] {} onDeck={} moving={} stopped={} atLandingFloor={}",
+                 bot->GetName(), onDeck ? 1 : 0, moving ? 1 : 0, stopped ? 1 : 0, atLandingFloor ? 1 : 0);
+        if (!stopped && !atLandingFloor)
             return TransportStep::NotReady;
 
         Position exit;
         if (!FindLiftExit(transport, landing, bot->GetPositionZ(), exit))
         {
-            // Do not detach at the shaft. Hold on the lift until the exit is valid.
-            return TransportStep::NotReady;
+            // The car collision can miss the exit probe at a lower landing. The graph dock is
+            // a walkable point; walk there instead of holding in the shaft.
+            exit.Relocate(landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ());
         }
 
         WalkStraight(bot, exit);
@@ -3775,6 +3995,7 @@ void MovementAction::ClearRideState()
 bool MovementAction::RideTransport(Transport* trans)
 {
     LastMovement& lastMove = AI_VALUE(LastMovement&, "last movement");
+    bool const debugRide = botAI->HasStrategy("debug", BOT_STATE_NON_COMBAT);
 
     if (!IsSet(lastMove.rideBoardedAt))
         lastMove.rideBoardedAt = WorldPosition(trans);
@@ -3791,30 +4012,109 @@ bool MovementAction::RideTransport(Transport* trans)
                     : boardedAt.GetExactDist2d(x, y) < BOARDING_STOP_RADIUS;
     };
 
-    if (lastMove.rideSettled &&
+    if (!lift && lastMove.rideSettled &&
         (!stopped || atBoardingStop(trans->GetPositionX(), trans->GetPositionY(), trans->GetPositionZ())))
         return false;
 
-    WorldPosition const dock = stopped ? GetStopDock(trans) : WorldPosition();
-    bool const haveDock = IsSet(dock);
+    WorldPosition dock = stopped ? GetStopDock(trans) : WorldPosition();
+    WorldPosition const liftFloor = GetLiftFloor(trans);
+
+    // The Freewind car does not report a clean stop at its lower landing. If the route ends
+    // at a dock at the current car floor, that dock is the landing even without the stop flag.
+    bool const backIsDock = lift && !stopped && IsSet(lastMove.lastPath.getBack()) &&
+        lastMove.lastPath.getBack().GetMapId() == trans->GetMapId() &&
+        lastMove.lastPath.getBack().GetExactDist2d(liftFloor.GetPositionX(), liftFloor.GetPositionY()) <=
+            TRANSPORT_BOARD_DISTANCE &&
+        std::fabs(lastMove.lastPath.getBack().GetPositionZ() - liftFloor.GetPositionZ()) <= 3.0f;
+    if (backIsDock)
+        dock = lastMove.lastPath.getBack();
+
+    // The path is clipped on the ride, so its back can be the boarding car. Ask the graph
+    // for a boarding-link dock at the current lift floor; this is the bottom entry when the
+    // car is down and the top entry when it is up.
+    bool haveDock = IsSet(dock);
+    if (lift && !haveDock)
+    {
+        WorldPosition const graphDock = sTravelNodeMap.GetTransportDock(
+            liftFloor, trans->GetEntry(), TRANSPORT_BOARD_DISTANCE, true);
+        if (IsSet(graphDock))
+        {
+            dock = graphDock;
+            haveDock = true;
+        }
+    }
+
+    // The go-travel destination is a second fallback when the graph has no usable dock.
+    if (lift && !haveDock)
+    {
+        GoTravelInfo const& go = AI_VALUE(GoTravelInfo&, "go travel");
+        if (go.active && go.destination.GetMapId() == trans->GetMapId() &&
+            go.destination.GetExactDist2d(liftFloor.GetPositionX(), liftFloor.GetPositionY()) <=
+                TRANSPORT_BOARD_DISTANCE &&
+            std::fabs(go.destination.GetPositionZ() - liftFloor.GetPositionZ()) <= 3.0f)
+        {
+            dock = go.destination;
+            haveDock = true;
+        }
+    }
     bool const boardingStop = haveDock && boardedAt.GetMapId() == dock.GetMapId() &&
                               atBoardingStop(dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ());
     bool const onDeck = IsStandingOnTransport(trans, bot);
     bool const moving = bot->isMoving();
 
-    if (!stopped || !haveDock)
+    auto pinToDeck = [&]()
+    {
+        if (!lift)
+            return;
+
+        float pinZ = liftFloor.GetPositionZ() + 1.5f;
+        float hullZ;
+        if (GetHullHeight(trans, liftFloor.GetPositionX(), liftFloor.GetPositionY(), liftFloor.GetPositionZ() + 1.5f,
+                          1.0f, hullZ))
+            pinZ = hullZ + 0.1f;
+
+        if (bot->GetExactDist2d(liftFloor.GetPositionX(), liftFloor.GetPositionY()) <= 2.0f &&
+            std::fabs(bot->GetPositionZ() - pinZ) <= 1.0f)
+            return;
+
+        bot->StopMovingOnCurrentPos();
+        bot->TeleportTo(bot->GetMapId(), liftFloor.GetPositionX(), liftFloor.GetPositionY(), pinZ,
+                        bot->GetOrientation(), TELE_TO_NOT_LEAVE_TRANSPORT);
+    };
+
+    if (debugRide)
+        LOG_INFO("playerbots",
+                 "[Ride] {} stopped={} haveDock={} dock=({:.1f},{:.1f},{:.1f}) onDeck={} moving={} "
+                 "settled={} boardingStop={} boarded=({:.1f},{:.1f},{:.1f})",
+                 bot->GetName(), stopped ? 1 : 0, haveDock ? 1 : 0, dock.GetPositionX(), dock.GetPositionY(),
+                 dock.GetPositionZ(), onDeck ? 1 : 0, moving ? 1 : 0, lastMove.rideSettled ? 1 : 0,
+                 boardingStop ? 1 : 0, boardedAt.GetPositionX(), boardedAt.GetPositionY(), boardedAt.GetPositionZ());
+
+    if (!haveDock)
+    {
+        pinToDeck();
+        if (lift)
+            botAI->SetNextCheckDelay(1000);
+        return lift;  // stay on the car between stops
+    }
+
+    if (!stopped && !lift)
         return false;
 
     if (boardingStop)
     {
-        if (moving)
-            return false;
-
         if (lift)
         {
+            // Hold and centre the passenger at the boarding stop. Returning false lets the
+            // normal path run and walk the bot off the moving car.
+            pinToDeck();
             lastMove.rideSettled = true;
-            return false;
+            botAI->SetNextCheckDelay(1000);
+            return true;
         }
+
+        if (moving)
+            return false;
 
         Position edgeDeck;
         if (!FindDeckPoint(trans, dock.GetPositionX(), dock.GetPositionY(), dock.GetPositionZ(), edgeDeck))
@@ -3872,9 +4172,36 @@ bool MovementAction::RideTransport(Transport* trans)
     }
 
     WorldPosition const landing = lift ? GetLiftExitTarget(trans, lastMove.lastPath, bot->GetPositionZ(), dock) : dock;
-    TransportStep const step = LeaveTransport(trans, landing);
-    if (step == TransportStep::NotReady)
+    bool const atPathEnd = lastMove.lastPath.getBack().GetExactDist2d(landing) <= TRANSPORT_BOARD_DISTANCE;
+    WorldPosition const liftPos = liftFloor;
+    bool const continues = lift && !atPathEnd &&
+        PathContinuesOnSameLift(lastMove.lastPath, liftPos, trans->GetEntry(), WorldPosition(bot));
+    if (debugRide)
+        LOG_INFO("playerbots", "[Ride] {} exit check landing=({:.1f},{:.1f},{:.1f}) atPathEnd={} continues={}",
+                 bot->GetName(), landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ(),
+                 atPathEnd ? 1 : 0, continues ? 1 : 0);
+    if (continues)
         return false;
+
+    // The dock lookup tolerates TRANSPORT_BOARD_DISTANCE, so a car that is still several yards above
+    // the stop already reports the destination dock. Static transports do not move their passengers
+    // server-side, so without the pin the bot stays at the height of the last tick while the car
+    // finishes its descent alone. Hold the bot on the animated deck until the car reaches the stop.
+    if (lift && std::fabs(liftFloor.GetPositionZ() - landing.GetPositionZ()) > 3.0f)
+    {
+        pinToDeck();
+        botAI->SetNextCheckDelay(1000);
+        return lift;
+    }
+
+    TransportStep const step = LeaveTransport(trans, landing);
+    if (debugRide)
+        LOG_INFO("playerbots", "[Ride] {} LeaveTransport step={}", bot->GetName(), static_cast<uint32>(step));
+    if (step == TransportStep::NotReady)
+    {
+        botAI->SetNextCheckDelay(1000);
+        return false;
+    }
 
     if (step == TransportStep::Done)
     {
@@ -3906,7 +4233,14 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     UpdateMovementState();
 
     if (Transport* ride = bot->GetTransport(); IsTravelRide(ride))
-        return botAI->CanMove() && RideTransport(ride);
+    {
+        bool const canMove = botAI->CanMove();
+        if (logMove)
+            LOG_INFO("playerbots", "[RideGate] {} ride={} static={} canMove={} settled={}", bot->GetName(),
+                     ride->GetEntry(), ride->IsStaticTransport() ? 1 : 0, canMove ? 1 : 0,
+                     AI_VALUE(LastMovement&, "last movement").rideSettled ? 1 : 0);
+        return canMove && RideTransport(ride);
+    }
 
     if (!IsMovingAllowed())
         return false;
@@ -3961,7 +4295,8 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
         (bot->GetTransport() ||
          lastMove.lastPath.getFront().GetMapId() == botPos.GetMapId()) &&
         lastMove.lastPath.getBack().distance(endPos) <
-            std::max(totalDistance * 0.1f, sPlayerbotAIConfig.TargetPosRecalcDistance))
+            std::max(totalDistance * 0.1f, sPlayerbotAIConfig.TargetPosRecalcDistance) &&
+        !HasNearSpecialMovement(lastMove.lastPath, botPos, sPlayerbotAIConfig.ReactDistance * 2.0f))
     {
         if (logMove)
             LOG_INFO("playerbots", "[MoveTo2] {} keep moving cached path tailDist={:.1f} total={:.1f}",
@@ -4058,7 +4393,9 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
         lastMove.lastCompletedTransportEntry = 0;
     }
 
-    // Transport boarding.
+    // Transport boarding. Search the full route, not only the clipped path: a multi-stop lift
+    // (the Howling Fjord 3-stop) is clipped at the entry, and the clipped path can be only the
+    // two walk entries. The completed-entry skip still removes the ride behind the bot.
     PathNodePoint const* boardP = nullptr;
     for (PathNodePoint const& p : lastMove.lastPath.GetPathRef())
     {
@@ -4077,12 +4414,30 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
         GameObjectTemplate const* boardTemplate = sObjectMgr->GetGameObjectTemplate(boardP->entry);
         bool const isLift = boardTemplate && boardTemplate->type == GAMEOBJECT_TYPE_TRANSPORT;
 
-        // Do not start the lift wait from far away. The normal path must bring the bot to
-        // the platform; starting early triggers the dry fallback and walks it back down the
-        // approach, then the travel action re-dispatches in a loop.
-        bool const atLift = !isLift ||
-            botPos.GetExactDist(boardP->point.GetPositionX(), boardP->point.GetPositionY(),
-                                boardP->point.GetPositionZ()) <= 5.0f;
+        // For a lift, the transport point is the platform position. When the platform is
+        // at the other floor, that point is empty air. Wait at the walk node before it
+        // (the rim/dock) and step onto the platform only when it is at this floor.
+        WorldPosition waitPoint = boardP->point;
+        if (isLift)
+        {
+            std::vector<PathNodePoint> const& refPath = lastMove.lastPath.GetPathRef();
+            size_t const boardIndex = boardP - &refPath[0];
+            if (boardIndex > 0)
+                waitPoint = refPath[boardIndex - 1].point;
+        }
+
+        // Once the walk onto the deck has started, keep the boarding state until the bot is on
+        // the platform or the car leaves. Without `boardStepping` here the 5y rim check drops the
+        // state as soon as the bot steps off the rim, and the normal path resumes down the shaft.
+        // Boarding from the platform centre is allowed only at the platform's own level: the bot
+        // under a raised WMO stop must keep walking to the entry/ramp, not be pulled up from
+        // the terrain below the platform.
+        bool const atPlatform =
+            isLift && botPos.GetExactDist2d(boardP->point.GetPositionX(), boardP->point.GetPositionY()) <= 8.0f &&
+            std::fabs(botPos.GetPositionZ() - boardP->point.GetPositionZ()) <= 2.5f;
+        bool const atLift =
+            !isLift || boardStepping || atPlatform ||
+            botPos.GetExactDist(waitPoint.GetPositionX(), waitPoint.GetPositionY(), waitPoint.GetPositionZ()) <= 5.0f;
 
         if (atLift)
         {
@@ -4104,7 +4459,11 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
 
             if (step == TransportStep::Done)
             {
-                lastMove.lastTransportEntry = boardP->entry;
+                // BoardLift can pick the other counterbalanced car of the same model when it is
+                // the one at this floor. Record the car the bot is actually on, or the ride
+                // record never matches it.
+                lastMove.lastTransportEntry =
+                    bot->GetTransport() ? bot->GetTransport()->GetEntry() : boardP->entry;
                 botAI->SetNextCheckDelay(1000);
                 return true;
             }
@@ -4174,6 +4533,32 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     {
         LOG_INFO("playerbots", "[MoveTo2] {} holding at transport node entry={}", bot->GetName(), path[0].entry);
         bot->StopMoving();
+        botAI->SetNextCheckDelay(1000);
+        return true;
+    }
+
+    // A two-point path is a straight source -> destination line. Over a distance with a large
+    // level change that is the glitch-flight beeline (the Freewind cliff), not a walk. Hold and
+    // let the resolver take the graph/lift instead of dispatching the straight spline. A full
+    // route with a transport is a lift trip, not a beeline; do not stop it at the entry.
+    bool fullPathHasTransport = false;
+    for (PathNodePoint const& p : lastMove.lastPath.GetPathRef())
+    {
+        if (p.type == PathNodeType::NODE_TRANSPORT && p.entry)
+        {
+            fullPathHasTransport = true;
+            break;
+        }
+    }
+
+    if (path.size() <= 2 && !localMove && !fullPathHasTransport &&
+        std::fabs(bot->GetPositionZ() - path.getBack().GetPositionZ()) > 20.0f)
+    {
+        LOG_INFO("playerbots", "[Glitch] {} 2-point beeline {:.0f}y dz={:.0f} -> stop and re-plan", bot->GetName(),
+                 totalDistance, std::fabs(bot->GetPositionZ() - path.getBack().GetPositionZ()));
+        bot->StopMoving();
+        lastMove.clear();
+        lastMove.antiGlideCooldownMs = getMSTime() + 2000;
         botAI->SetNextCheckDelay(1000);
         return true;
     }

@@ -6,6 +6,7 @@
 
 #include "TravelAction.h"
 #include "GoTravelValue.h"
+#include "LastMovementValue.h"
 #include "PlayerbotTextMgr.h"
 #include "Playerbots.h"
 
@@ -32,6 +33,15 @@ void GoTravel::Start(PlayerbotAI* botAI, WorldPosition const& destination, std::
     // same as the previous one, so MoveFarTo would not clear them, and a stale timer
     // would teleport the bot on the first tick.
     botAI->rpgInfo.SetMoveFarTo(destination);
+
+    // Do not inherit a ride from the previous trip. If the bot left a lift after a failed
+    // boarding, `lastTransportEntry` marks that lift completed on the first tick, and the
+    // new route then skips its boarding point entirely.
+    LastMovement& lastMove = botAI->GetAiObjectContext()->GetValue<LastMovement&>("last movement")->Get();
+    lastMove.lastTransportEntry = 0;
+    lastMove.lastCompletedTransportEntry = 0;
+    lastMove.rideBoardedAt = WorldPosition();
+    lastMove.rideSettled = false;
 
     LOG_INFO("playerbots", "[GoTravel] {} start '{}' map{} ({:.0f},{:.0f},{:.0f})", botAI->GetBot()->GetName(),
              name, destination.GetMapId(), destination.GetPositionX(), destination.GetPositionY(),
@@ -79,6 +89,11 @@ bool MoveToGoTravelDestinationAction::isUseful()
 
 bool EndGoTravelAction::Execute(Event /*event*/)
 {
+    // A lift/boat is still moving the bot. Do not end the trip at a point that the transport
+    // happens to pass: the bot must disembark first, or it ends the trip standing on the car.
+    if (bot->GetTransport())
+        return false;
+
     GoTravelInfo const& info = AI_VALUE(GoTravelInfo&, "go travel");
 
     if (info.active)

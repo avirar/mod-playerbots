@@ -1562,6 +1562,14 @@ bool RandomPlayerbotMgr::ProcessBot(uint32 bot)
     Player* player = GetPlayerBot(botGUID);
     PlayerbotAI* botAI = player ? GET_PLAYERBOT_AI(player) : nullptr;
 
+    if (IsTestBot(bot))
+    {
+        if (!player)
+            AddPlayerBot(botGUID, 0);
+
+        return true;
+    }
+
     uint32 isValid = GetEventValue(bot, "add");
     if (!isValid)
     {
@@ -1654,6 +1662,8 @@ bool RandomPlayerbotMgr::ProcessBot(uint32 bot)
 
 bool RandomPlayerbotMgr::ProcessBot(Player* bot)
 {
+    if (IsTestBot(bot->GetGUID().GetCounter()))
+        return true;
 
     PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot);
     if (!botAI)
@@ -2735,7 +2745,8 @@ bool RandomPlayerbotMgr::HandlePlayerbotConsoleCommand(ChatHandler* /*handler*/,
 
     if (!args || !*args)
     {
-        LOG_ERROR("playerbots", "Usage: rndbot stats/queststats/questdump/update/reset/init/refresh/add/remove");
+        LOG_ERROR("playerbots",
+                  "Usage: rndbot stats/queststats/questdump/update/reset/init/refresh/add/remove/test/untest");
         return false;
     }
 
@@ -2791,6 +2802,8 @@ bool RandomPlayerbotMgr::HandlePlayerbotConsoleCommand(ChatHandler* /*handler*/,
     handlers["revive"] = &RandomPlayerbotMgr::Revive;
     handlers["grind"] = &RandomPlayerbotMgr::RandomTeleport;
     handlers["change_strategy"] = &RandomPlayerbotMgr::ChangeStrategy;
+    handlers["test"] = &RandomPlayerbotMgr::FreezeTestBot;
+    handlers["untest"] = &RandomPlayerbotMgr::UnfreezeTestBot;
 
     for (std::map<std::string, ConsoleCommandHandler>::iterator j = handlers.begin(); j != handlers.end(); ++j)
     {
@@ -3672,6 +3685,49 @@ void RandomPlayerbotMgr::RandomTeleportForRpg(Player* bot)
     LOG_DEBUG("playerbots", "Random teleporting bot {} for RPG ({} locations available)", bot->GetName().c_str(),
               rpgLocsCacheLevel[race].size());
     RandomTeleport(bot, rpgLocsCacheLevel[race][level], true);
+}
+
+void RandomPlayerbotMgr::FreezeTestBot(Player* bot)
+{
+    if (!bot)
+        return;
+
+    uint32 const id = bot->GetGUID().GetCounter();
+    _testBots.insert(id);
+
+    // A frozen test bot must travel without flight points. Clear the learned taxi nodes so the
+    // travel graph rejects every flight path; the taxi cheat is off for the same reason.
+    bot->m_taxi = PlayerTaxi();
+
+    if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot))
+    {
+        botAI->ChangeStrategy("-rpg,-grind,-loot,+stay", BOT_STATE_NON_COMBAT);
+        botAI->ChangeStrategy("-rpg,-grind,-loot,+stay", BOT_STATE_COMBAT);
+    }
+
+    bot->CombatStopWithPets(true);
+    bot->SetPvP(false);
+    bot->RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+    bot->SetUnitFlag(static_cast<UnitFlags>(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC |
+                                            UNIT_FLAG_IMMUNE_TO_NPC));
+    LOG_INFO("playerbots", "Test bot {} frozen; random manager and hostile targeting are disabled",
+             bot->GetName());
+}
+
+void RandomPlayerbotMgr::UnfreezeTestBot(Player* bot)
+{
+    if (!bot)
+        return;
+
+    _testBots.erase(bot->GetGUID().GetCounter());
+    bot->RemoveUnitFlag(static_cast<UnitFlags>(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC |
+                                               UNIT_FLAG_IMMUNE_TO_NPC));
+    LOG_INFO("playerbots", "Test bot {} released", bot->GetName());
+}
+
+bool RandomPlayerbotMgr::IsTestBot(uint32 bot) const
+{
+    return _testBots.count(bot) != 0;
 }
 
 void RandomPlayerbotMgr::Remove(Player* bot)

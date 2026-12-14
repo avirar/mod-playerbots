@@ -171,6 +171,9 @@ public:
     void Revive(Player* player);
     void ChangeStrategy(Player* player);
     void ChangeStrategyOnce(Player* player);
+    void FreezeTestBot(Player* bot);
+    void UnfreezeTestBot(Player* bot);
+    bool IsTestBot(uint32 bot) const;
     uint32 GetValue(Player* bot, std::string const& type);
     uint32 GetValue(uint32 bot, std::string const& type);
     std::string GetData(uint32 bot, std::string const& type);
@@ -296,6 +299,7 @@ private:
     std::unordered_map<uint32, ObjectGuid::LowType> BattleMasterSpawnIds;
     std::unordered_map<uint32, BotEventCache> eventCache;
     std::unordered_set<uint32> currentBots;
+    std::unordered_set<uint32> _testBots;
     uint32 playersLevel;
     // Written on the world thread, read from map threads.
     std::set<std::pair<uint32, uint32>> _playerZones;

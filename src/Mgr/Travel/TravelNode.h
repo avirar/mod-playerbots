@@ -705,7 +705,7 @@ public:
         return it == _transportTeams.end() ? TransportTeam::Any : it->second;
     }
 
-    static WorldPosition GetLiftFloor(uint32 entry, WorldPosition const& origin);
+    static WorldPosition GetLiftFloor(uint32 displayId, WorldPosition const& origin);
     static bool IsLiftDecoration(uint32 entry);
 
     // Get Random Node
@@ -747,7 +747,7 @@ public:
     void generateTransportNodes();
     void generatePortalNodes();
     void makeDockNode(TravelNode* node, WorldPosition exitPos,
-                      std::string const dockName);
+                      std::string const dockName, uint32 entry, bool exactHeight = false);
     bool FindPierWaitPoint(Map* map, WorldPosition stop, WorldPosition& waitPoint);
     void generateZoneMeanNodes();
 
