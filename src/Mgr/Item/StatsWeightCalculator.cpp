@@ -105,7 +105,8 @@ void StatsWeightCalculator::Reset()
     }
 }
 
-float StatsWeightCalculator::CalculateItem(uint32 itemId, int32 randomPropertyIds, int32 slot)
+float StatsWeightCalculator::CalculateItem(uint32 itemId, int32 randomPropertyIds, int32 slot,
+                                           bool ignoreWeaponSlotBudget)
 {
     ItemTemplate const* proto = &sObjectMgr->GetItemTemplateStore()->at(itemId);
 
@@ -147,7 +148,7 @@ float StatsWeightCalculator::CalculateItem(uint32 itemId, int32 randomPropertyId
         weight_ += stats_weights_[i] * collector_->stats[i];
     }
 
-    CalculateItemTypePenalty(proto);
+    CalculateItemTypePenalty(proto, ignoreWeaponSlotBudget);
 
     // Value the tier on the stats that survive the clamp, on top of the item's own clamped
     // stats. A tier whose weighted delta is ~zero (most raid tier procs only produce
@@ -731,7 +732,7 @@ void StatsWeightCalculator::CalculateSocketBonus(Player* /*player*/, ItemTemplat
     weight_ *= multiplier;
 }
 
-void StatsWeightCalculator::CalculateItemTypePenalty(ItemTemplate const* proto)
+void StatsWeightCalculator::CalculateItemTypePenalty(ItemTemplate const* proto, bool ignoreWeaponSlotBudget)
 {
     // // penalty for different type armor
     // if (proto->Class == ITEM_CLASS_ARMOR && proto->SubClass >= ITEM_SUBCLASS_ARMOR_CLOTH &&
@@ -748,7 +749,8 @@ void StatsWeightCalculator::CalculateItemTypePenalty(ItemTemplate const* proto)
 
         if (isDoubleHand)
         {
-            weight_ *= 0.5;
+            if (!ignoreWeaponSlotBudget)
+                weight_ *= 0.5f;
             // spec without double hand
             // enhancement, rogue, ice dk, unholy dk, shield tank, fury warrior without titan's grip but with duel wield
             if (((cls == CLASS_SHAMAN && tab == SHAMAN_TAB_ENHANCEMENT && player_->CanDualWield()) ||
@@ -775,16 +777,19 @@ void StatsWeightCalculator::CalculateItemTypePenalty(ItemTemplate const* proto)
             {
                 weight_ *= 0.1;
             }
-            // caster's main hand (cannot duel weapon but can equip two-hands stuff)
-            if ((cls == CLASS_MAGE || cls == CLASS_PRIEST || cls == CLASS_WARLOCK || cls == CLASS_DRUID ||
-                (cls == CLASS_SHAMAN && !player_->CanDualWield())) &&
-                !(cls == CLASS_PALADIN && tab == PALADIN_TAB_HOLY))
+            if (!ignoreWeaponSlotBudget)
             {
-                weight_ *= 0.65;
-            }
-            if (cls == CLASS_PALADIN && tab == PALADIN_TAB_HOLY)
-            {
-                weight_ *= 0.8;
+                // caster's main hand (cannot duel weapon but can equip two-hands stuff)
+                if ((cls == CLASS_MAGE || cls == CLASS_PRIEST || cls == CLASS_WARLOCK || cls == CLASS_DRUID ||
+                    (cls == CLASS_SHAMAN && !player_->CanDualWield())) &&
+                    !(cls == CLASS_PALADIN && tab == PALADIN_TAB_HOLY))
+                {
+                    weight_ *= 0.65f;
+                }
+                if (cls == CLASS_PALADIN && tab == PALADIN_TAB_HOLY)
+                {
+                    weight_ *= 0.8f;
+                }
             }
         }
         // fury with titan's grip

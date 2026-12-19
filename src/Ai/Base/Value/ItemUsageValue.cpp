@@ -17,6 +17,7 @@
 #include "RandomItemMgr.h"
 #include "ServerFacade.h"
 #include "StatsWeightCalculator.h"
+#include "WeaponLoadout.h"
 
 #include <unordered_set>
 
@@ -277,7 +278,9 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto, 
     pItem->RemoveFromUpdateQueueOf(bot);
     delete pItem;
 
-    if (result != EQUIP_ERR_OK && result != EQUIP_ERR_CANT_CARRY_MORE_OF_THIS)
+    bool const handItem = WeaponLoadout::IsHandItem(itemProto);
+    bool const offHandBlockedByTwoHander = handItem && result == EQUIP_ERR_CANT_EQUIP_WITH_TWOHANDED;
+    if (result != EQUIP_ERR_OK && result != EQUIP_ERR_CANT_CARRY_MORE_OF_THIS && !offHandBlockedByTwoHander)
         return ITEM_USAGE_NONE;
 
     // Check if unique items are equipped or not
@@ -324,6 +327,9 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto, 
     bool isPvp = sRandomPlayerbotMgr.IsSpecPvp(bot->GetGUID().GetCounter(), bot->getClass());
     if (isPvp)
         calculator.SetPvpSpec(true);
+
+    if (WeaponLoadout::IsHandItem(itemProto))
+        return QueryItemUsageForHandItem(itemProto, randomPropertyId, calculator);
 
     float itemScore = calculator.CalculateItem(itemProto->ItemId, randomPropertyId);
 
@@ -466,6 +472,76 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemTemplate const* itemProto, 
         if (oldItemIsBroken && !itemIsBroken)
             return ITEM_USAGE_EQUIP;
     }
+    return ITEM_USAGE_NONE;
+}
+
+ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, int32 randomPropertyId,
+                                                     StatsWeightCalculator& calculator)
+{
+    if (proto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.CanEquipWeapon(proto, bot->getClass()))
+        return ITEM_USAGE_NONE;
+
+    if (proto->Class == ITEM_CLASS_WEAPON && proto->InventoryType == INVTYPE_2HWEAPON && bot->CanTitanGrip())
+    {
+        bool const validTitanGripWeapon = proto->SubClass == ITEM_SUBCLASS_WEAPON_AXE2 ||
+                                          proto->SubClass == ITEM_SUBCLASS_WEAPON_MACE2 ||
+                                          proto->SubClass == ITEM_SUBCLASS_WEAPON_SWORD2;
+        if (!validTitanGripWeapon)
+            return ITEM_USAGE_NONE;
+    }
+
+    Item* candidateItem = CurrentItem(proto);
+    WeaponLoadout loadout(bot, calculator);
+    WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, randomPropertyId, candidateItem);
+    if (!choice.valid)
+        return ITEM_USAGE_NONE;
+
+    float const itemScore = choice.score;
+    float const oldScore = choice.currentScore;
+    bool shouldEquip = itemScore != 0.0f;
+
+    Item* oldItem = choice.replacedItem;
+    if (!oldItem)
+    {
+        if (shouldEquip)
+            return ITEM_USAGE_EQUIP;
+        return ITEM_USAGE_BAD_EQUIP;
+    }
+
+    bool shouldEquipInSlot = shouldEquip;
+    if (itemScore != 0.0f || oldScore != 0.0f)
+        shouldEquipInSlot = itemScore > oldScore * sPlayerbotAIConfig.EquipUpgradeThreshold;
+
+    ItemTemplate const* oldItemProto = oldItem->GetTemplate();
+    bool existingShouldEquip = true;
+    if (oldItemProto->Class == ITEM_CLASS_WEAPON &&
+        !sRandomItemMgr.CanEquipWeapon(oldItemProto, bot->getClass()))
+        existingShouldEquip = false;
+    if (oldItemProto->Class == ITEM_CLASS_ARMOR &&
+        !sRandomItemMgr.CanEquipArmor(oldItemProto, bot->getClass(), bot->GetLevel()))
+        existingShouldEquip = false;
+
+    bool const isBetter = itemScore > oldScore;
+    Item* item = CurrentItem(proto);
+    bool const itemIsBroken =
+        item && item->GetUInt32Value(ITEM_FIELD_DURABILITY) == 0 &&
+        item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) > 0;
+    bool const oldItemIsBroken =
+        oldItem->GetUInt32Value(ITEM_FIELD_DURABILITY) == 0 &&
+        oldItem->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) > 0;
+
+    if (proto->ItemId != oldItemProto->ItemId && (shouldEquipInSlot || !existingShouldEquip) && isBetter)
+    {
+        if (itemIsBroken && !oldItemIsBroken)
+            return ITEM_USAGE_BROKEN_EQUIP;
+        if (shouldEquipInSlot)
+            return ITEM_USAGE_EQUIP;
+        return ITEM_USAGE_BAD_EQUIP;
+    }
+
+    if (oldItemIsBroken && !itemIsBroken)
+        return ITEM_USAGE_EQUIP;
+
     return ITEM_USAGE_NONE;
 }
 

@@ -14,6 +14,7 @@ class Bag;
 class Item;
 class Player;
 class PlayerbotAI;
+class StatsWeightCalculator;
 
 struct ItemTemplate;
 struct ParsedItemUsage
@@ -50,6 +51,8 @@ public:
 
 protected:
     ItemUsage QueryItemUsageForEquip(ItemTemplate const* proto, int32 randomPropertyId = 0);
+    ItemUsage QueryItemUsageForHandItem(ItemTemplate const* proto, int32 randomPropertyId,
+                                        StatsWeightCalculator& calculator);
     ItemUsage QueryItemUsageForAmmo(ItemTemplate const* proto);
     ItemUsage QueryItemUsageForQuiver(ItemTemplate const* proto);
     ItemUsage QueryItemUsageForToken(ItemTemplate const* proto);

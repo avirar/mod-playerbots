@@ -29,7 +29,8 @@ class StatsWeightCalculator
 public:
     StatsWeightCalculator(Player* player);
     void Reset();
-    float CalculateItem(uint32 itemId, int32 randomPropertyId = 0, int32 slot = -1);
+    float CalculateItem(uint32 itemId, int32 randomPropertyId = 0, int32 slot = -1,
+                        bool ignoreWeaponSlotBudget = false);
     float CalculateEnchant(uint32 enchantId, uint32 weaponDelay = 0, bool isRanged = false);
     int32 PickBestRandomPropertyId(uint32 itemId);
 
@@ -53,7 +54,7 @@ public:
                              std::array<float, STATS_TYPE_MAX>& setBonusStats);
     void CalculateSocketBonus(Player* player, ItemTemplate const* proto);
 
-    void CalculateItemTypePenalty(ItemTemplate const* proto);
+    void CalculateItemTypePenalty(ItemTemplate const* proto, bool ignoreWeaponSlotBudget);
     float ApplyPreferredSpecWeapons(ItemTemplate const* proto, int32 slot);
 
     bool NotBestArmorType(uint32 item_subclass_armor);

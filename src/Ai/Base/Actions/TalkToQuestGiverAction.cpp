@@ -13,6 +13,7 @@
 #include "Playerbots.h"
 #include "QuestDef.h"
 #include "StatsWeightCalculator.h"
+#include "WeaponLoadout.h"
 #include "WorldPacket.h"
 
 bool TalkToQuestGiverAction::ProcessQuest(Quest const* quest, Object* questGiver)
@@ -177,6 +178,7 @@ void TalkToQuestGiverAction::RewardMultipleItem(Quest const* quest, Object* ques
         if (!bestIds.empty())
         {
             StatsWeightCalculator calc(bot);
+            WeaponLoadout loadout(bot, calc);
             uint32 best = 0;
             float bestScore = 0;
             for (uint32 id : bestIds)
@@ -186,7 +188,9 @@ void TalkToQuestGiverAction::RewardMultipleItem(Quest const* quest, Object* ques
                 uint8 rewardSlot = NULL_SLOT;
                 if (rewardProto)
                     rewardSlot = botAI->FindEquipSlot(rewardProto, NULL_SLOT, true);
-                float score = calc.CalculateItem(itemId, 0, rewardSlot);
+                float score = rewardProto && WeaponLoadout::IsHandItem(rewardProto)
+                    ? loadout.EvaluateHandItem(itemId, 0).score
+                    : calc.CalculateItem(itemId, 0, rewardSlot);
                 if (score > bestScore)
                 {
                     bestScore = score;

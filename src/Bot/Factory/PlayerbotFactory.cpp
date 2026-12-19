@@ -38,6 +38,7 @@
 #include "ReputationMgr.h"
 #include "SharedDefines.h"
 #include "StatsWeightCalculator.h"
+#include "WeaponLoadout.h"
 #include "SpellMgr.h"
 #include "Trainer.h"
 #include "World.h"
@@ -2425,110 +2426,21 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         uint32 itemId = 0;
         int32 randomProp = 0;
         float score = -1.0f;
+        Item* existingItem = nullptr;
     };
 
-    // Pick at random among the wearable candidates that score at least RandomGearScoreRatio of the best one
-    // and at least minScore.
-    auto pickItemForSlot = [&](uint8 slot, std::vector<std::pair<uint32, int32>> const& ids, float minScore) -> SlotPick
+    struct WeaponLoadoutPick
     {
-        std::vector<SlotPick> ranked;
-        ranked.reserve(ids.size());
-        uint8 const preferredArmorType =
-            sPlayerbotAIConfig.PreferClassArmorType ? GetPreferredArmorType(bot->getClass()) : 0;
-        for (auto const& [itemId, randomProp] : ids)
-        {
-            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
-            float score = calculator.CalculateItem(itemId, randomProp, slot);
-            if (score > 0.0f && proto && proto->Class == ITEM_CLASS_ARMOR && preferredArmorType != 0 &&
-                proto->SubClass == preferredArmorType)
-                score *= 3.0f;
-            ranked.push_back({itemId, randomProp, score});
-        }
-
-        std::stable_sort(ranked.begin(), ranked.end(),
-                         [](SlotPick const& a, SlotPick const& b) { return a.score > b.score; });
-
-        float const scoreRatio = std::clamp(sPlayerbotAIConfig.RandomGearScoreRatio, 0.0f, 1.0f);
-        std::vector<SlotPick> wearable;
-        for (SlotPick const& candidate : ranked)
-        {
-            if (candidate.score <= -1.0f || candidate.score < minScore)
-                break;
-            // The first wearable item has the best score. If that score is 0 or less, the bot uses only that item.
-            if (!wearable.empty() &&
-                (wearable.front().score <= 0.0f || candidate.score < wearable.front().score * scoreRatio))
-                break;
-            // Do the expensive equip checks only on the items that are in the score range.
-            if (!CanEquipItem(sObjectMgr->GetItemTemplate(candidate.itemId)))
-                continue;
-            uint16 dest;
-            if (!CanEquipUnseenItem(slot, dest, candidate.itemId))
-                continue;
-            wearable.push_back(candidate);
-            // A ratio of 1 keeps the first best item, so ties do not add randomness.
-            if (scoreRatio >= 1.0f)
-                break;
-        }
-
-        if (wearable.empty())
-            return {};
-        return wearable[urand(0, uint32(wearable.size()) - 1)];
+        SlotPick mainHand;
+        SlotPick offHand;
+        float score = -1.0f;
     };
 
-    for (int32 slot : initSlotsOrder)
+    WeaponLoadout weaponLoadout(bot, calculator);
+
+    // Collect generated candidates for a slot in the same quality and level windows as before.
+    auto collectCandidatesForSlot = [&](int32 slot)
     {
-        if (slot == EQUIPMENT_SLOT_TABARD || slot == EQUIPMENT_SLOT_BODY)
-            continue;
-
-        if (level < 50 && (slot == EQUIPMENT_SLOT_TRINKET1 || slot == EQUIPMENT_SLOT_TRINKET2))
-            continue;
-
-        if (level < 30 && (slot == EQUIPMENT_SLOT_NECK || slot == EQUIPMENT_SLOT_HEAD))
-            continue;
-
-        if (level < 20 && (slot == EQUIPMENT_SLOT_FINGER1 || slot == EQUIPMENT_SLOT_FINGER2))
-            continue;
-
-        if (level < 5 && (slot != EQUIPMENT_SLOT_MAINHAND) && (slot != EQUIPMENT_SLOT_OFFHAND) &&
-            (slot != EQUIPMENT_SLOT_FEET) && (slot != EQUIPMENT_SLOT_LEGS) && (slot != EQUIPMENT_SLOT_CHEST) &&
-            (slot != EQUIPMENT_SLOT_RANGED))
-            continue;
-
-        // Exclude resilience weighting for trinkets
-        bool isTrinketSlot = (slot == EQUIPMENT_SLOT_TRINKET1 || slot == EQUIPMENT_SLOT_TRINKET2);
-        calculator.SetExcludeResilience(isTrinketSlot);
-
-        Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-
-        if (second_chance && oldItem)
-        {
-            bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
-        }
-
-        oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-
-        // PvP specs: force TRINKET1 to the best available CC-break trinket.
-        if (slot == EQUIPMENT_SLOT_TRINKET1 && pvpTrinket1 != 0)
-        {
-            if (oldItem)
-            {
-                uint8 bagIndex = oldItem->GetBagSlot();
-                uint8 oldSlot  = oldItem->GetSlot();
-                uint8 dstBag   = NULL_BAG;
-                WorldPacket packet(CMSG_AUTOSTORE_BAG_ITEM, 3);
-                packet << bagIndex << oldSlot << dstBag;
-                WorldPackets::Item::AutoStoreBagItem nicePacket(std::move(packet));
-                nicePacket.Read();
-                bot->GetSession()->HandleAutoStoreBagItemOpcode(nicePacket);
-                oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-                if (oldItem) continue;
-            }
-            uint16 dest;
-            if (CanEquipUnseenItem(slot, dest, pvpTrinket1))
-                bot->EquipNewItem(dest, pvpTrinket1, true);
-            continue;
-        }
-
         int32 desiredQuality = itemQuality;
         if (urand(0, 100) < 100 * sPlayerbotAIConfig.RandomGearLoweringChance && desiredQuality > ITEM_QUALITY_NORMAL)
             desiredQuality--;
@@ -2539,8 +2451,6 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         int32 const topQuality = desiredQuality;
         bool belowWindow = false;
         bool foundWearable = false;  // a candidate under the gear score limit passes the equip checks below
-        // Nothing fits next to a two-hander, so searching on would only cost time.
-        bool const offhandBlocked = slot == EQUIPMENT_SLOT_OFFHAND && bot->IsTwoHandUsed() && !bot->CanTitanGrip();
 
         auto hasWearableCandidate = [&]() -> bool
         {
@@ -2560,9 +2470,9 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         {
             if (desiredQuality == ITEM_QUALITY_UNCOMMON)
             {
-                if (gearScoreLimit != 0 && !offhandBlocked)
+                if (gearScoreLimit != 0)
                     foundWearable = hasWearableCandidate();
-                if (!belowWindow && gearScoreLimit != 0 && windowFloor > 0 && !offhandBlocked && !foundWearable)
+                if (!belowWindow && gearScoreLimit != 0 && windowFloor > 0 && !foundWearable)
                 {
                     belowWindow = true;
                     levelTop = windowFloor;
@@ -2639,6 +2549,327 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
                 }
             }
         } while (items[slot].size() < 25 && nextSearchStep());
+    };
+
+    auto moveOldItemToBag = [&](Item* oldItem) -> bool
+    {
+        if (!oldItem)
+            return true;
+        uint8 const equipSlot = oldItem->GetSlot();
+        uint8 const bagIndex = oldItem->GetBagSlot();
+        uint8 const dstBag = NULL_BAG;
+        WorldPacket packet(CMSG_AUTOSTORE_BAG_ITEM, 3);
+        packet << bagIndex << equipSlot << dstBag;
+        WorldPackets::Item::AutoStoreBagItem nicePacket(std::move(packet));
+        nicePacket.Read();
+        bot->GetSession()->HandleAutoStoreBagItemOpcode(nicePacket);
+        return bot->GetItemByPos(INVENTORY_SLOT_BAG_0, equipSlot) != oldItem;
+    };
+
+    auto selectAndEquipWeaponLoadout = [&](bool incrementalBaseline)
+    {
+        Item* currentMainHand = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+        Item* currentOffHand = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+        float const currentScore = weaponLoadout.ScoreEquippedLoadout();
+
+        std::vector<SlotPick> mainCandidates;
+        std::vector<SlotPick> offCandidates;
+
+        auto addCandidate = [&](std::vector<SlotPick>& list, uint8 slot, uint32 itemId, int32 randomProp,
+                                Item* existingItem)
+        {
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+            if (!proto)
+                return;
+            if (slot == EQUIPMENT_SLOT_MAINHAND)
+            {
+                if (!weaponLoadout.CanUseInMainHand(proto))
+                    return;
+            }
+            else if (!weaponLoadout.CanUseInOffHand(proto))
+                return;
+            float const score = weaponLoadout.Score(itemId, randomProp, slot);
+            list.push_back({itemId, randomProp, score, existingItem});
+        };
+
+        for (auto const& [itemId, randomProp] : items[EQUIPMENT_SLOT_MAINHAND])
+            addCandidate(mainCandidates, EQUIPMENT_SLOT_MAINHAND, itemId, randomProp, nullptr);
+        for (auto const& [itemId, randomProp] : items[EQUIPMENT_SLOT_OFFHAND])
+            addCandidate(offCandidates, EQUIPMENT_SLOT_OFFHAND, itemId, randomProp, nullptr);
+
+        if (incrementalBaseline)
+        {
+            if (currentMainHand && currentMainHand->GetTemplate())
+                addCandidate(mainCandidates, EQUIPMENT_SLOT_MAINHAND, currentMainHand->GetEntry(),
+                             currentMainHand->GetItemRandomPropertyId(), currentMainHand);
+            if (currentOffHand && currentOffHand->GetTemplate())
+                addCandidate(offCandidates, EQUIPMENT_SLOT_OFFHAND, currentOffHand->GetEntry(),
+                             currentOffHand->GetItemRandomPropertyId(), currentOffHand);
+        }
+
+        if (mainCandidates.empty() && offCandidates.empty())
+            return;
+
+        std::vector<WeaponLoadoutPick> ranked;
+        for (SlotPick const& mainPick : mainCandidates)
+        {
+            ItemTemplate const* mainProto = sObjectMgr->GetItemTemplate(mainPick.itemId);
+            if (WeaponLoadout::IsTwoHander(mainProto) && !bot->CanTitanGrip())
+            {
+                ranked.push_back({mainPick, {}, mainPick.score});
+                continue;
+            }
+
+            if (offCandidates.empty())
+            {
+                ranked.push_back({mainPick, {}, mainPick.score});
+                continue;
+            }
+
+            for (SlotPick const& offPick : offCandidates)
+                ranked.push_back({mainPick, offPick, mainPick.score + offPick.score});
+        }
+
+        if (mainCandidates.empty())
+        {
+            for (SlotPick const& offPick : offCandidates)
+                ranked.push_back({{}, offPick, offPick.score});
+        }
+
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](WeaponLoadoutPick const& a, WeaponLoadoutPick const& b)
+                         { return a.score > b.score; });
+
+        float const scoreRatio = std::clamp(sPlayerbotAIConfig.RandomGearScoreRatio, 0.0f, 1.0f);
+        float const minScore = incrementalBaseline ? 1.2f * currentScore : std::numeric_limits<float>::lowest();
+        std::vector<WeaponLoadoutPick> wearable;
+        for (WeaponLoadoutPick const& option : ranked)
+        {
+            if (option.score <= -1.0f || option.score < minScore)
+                break;
+            if (!wearable.empty() &&
+                (wearable.front().score <= 0.0f || option.score < wearable.front().score * scoreRatio))
+                break;
+
+            ItemTemplate const* mainProto = option.mainHand.itemId
+                ? sObjectMgr->GetItemTemplate(option.mainHand.itemId) : nullptr;
+            ItemTemplate const* offProto = option.offHand.itemId
+                ? sObjectMgr->GetItemTemplate(option.offHand.itemId) : nullptr;
+            if (option.mainHand.itemId &&
+                (!mainProto || !weaponLoadout.CanUseInMainHand(mainProto) ||
+                 (!option.mainHand.existingItem && !CanEquipItem(mainProto))))
+                continue;
+            if (option.offHand.itemId &&
+                (!offProto || !weaponLoadout.CanUseInOffHand(offProto) ||
+                 (!option.offHand.existingItem && !CanEquipItem(offProto))))
+                continue;
+            wearable.push_back(option);
+            if (scoreRatio >= 1.0f)
+                break;
+        }
+
+        if (wearable.empty())
+            return;
+
+        WeaponLoadoutPick const pick = wearable[urand(0, uint32(wearable.size()) - 1)];
+
+        Item* currentMh = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+        Item* currentOh = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+        if (incrementalBaseline && pick.score <= currentScore)
+            return;
+
+        bool const keepMainHand = currentMh &&
+            (pick.mainHand.itemId == 0 ||
+             (pick.mainHand.existingItem && pick.mainHand.existingItem == currentMh));
+        ItemTemplate const* selectedMainProto = pick.mainHand.itemId
+            ? sObjectMgr->GetItemTemplate(pick.mainHand.itemId)
+            : (keepMainHand && currentMh ? currentMh->GetTemplate() : nullptr);
+        bool const selectedMainIsTwoHander =
+            selectedMainProto && WeaponLoadout::IsTwoHander(selectedMainProto) && !bot->CanTitanGrip();
+        bool const keepOffHand = currentOh && !selectedMainIsTwoHander &&
+            (pick.offHand.itemId == 0 ||
+             (pick.offHand.existingItem && pick.offHand.existingItem == currentOh)) &&
+            currentOh->GetTemplate() && weaponLoadout.CanUseInOffHand(currentOh->GetTemplate());
+
+        if (pick.mainHand.itemId && !keepMainHand)
+        {
+            uint16 dest;
+            if (!CanEquipUnseenItem(EQUIPMENT_SLOT_MAINHAND, dest, pick.mainHand.itemId))
+                return;
+        }
+
+        if (!keepMainHand && currentMh && !moveOldItemToBag(currentMh))
+            return;
+        if (!keepOffHand && currentOh && !moveOldItemToBag(currentOh))
+            return;
+
+        if (pick.mainHand.itemId && !keepMainHand)
+        {
+            uint16 dest;
+            if (CanEquipUnseenItem(EQUIPMENT_SLOT_MAINHAND, dest, pick.mainHand.itemId))
+            {
+                if (Item* equipped = bot->EquipNewItem(dest, pick.mainHand.itemId, true))
+                {
+                    if (pick.mainHand.randomProp != 0)
+                    {
+                        uint8 equipSlot = equipped->GetSlot();
+                        bot->_ApplyItemMods(equipped, equipSlot, false);
+                        equipped->SetItemRandomProperties(pick.mainHand.randomProp);
+                        bot->_ApplyItemMods(equipped, equipSlot, true);
+                    }
+                }
+            }
+        }
+
+        bool const keepSelectedOffHand = keepOffHand &&
+            (pick.offHand.itemId == 0 || pick.offHand.existingItem == currentOh);
+        if (pick.offHand.itemId && !keepSelectedOffHand)
+        {
+            uint16 dest;
+            if (CanEquipUnseenItem(EQUIPMENT_SLOT_OFFHAND, dest, pick.offHand.itemId))
+            {
+                if (Item* equipped = bot->EquipNewItem(dest, pick.offHand.itemId, true))
+                {
+                    if (pick.offHand.randomProp != 0)
+                    {
+                        uint8 equipSlot = equipped->GetSlot();
+                        bot->_ApplyItemMods(equipped, equipSlot, false);
+                        equipped->SetItemRandomProperties(pick.offHand.randomProp);
+                        bot->_ApplyItemMods(equipped, equipSlot, true);
+                    }
+                }
+            }
+        }
+        bot->AutoUnequipOffhandIfNeed();
+    };
+
+    // Pick at random among the wearable candidates that score at least RandomGearScoreRatio of the best one
+    // and at least minScore.
+    auto pickItemForSlot = [&](uint8 slot, std::vector<std::pair<uint32, int32>> const& ids, float minScore) -> SlotPick
+    {
+        std::vector<SlotPick> ranked;
+        ranked.reserve(ids.size());
+        uint8 const preferredArmorType =
+            sPlayerbotAIConfig.PreferClassArmorType ? GetPreferredArmorType(bot->getClass()) : 0;
+        for (auto const& [itemId, randomProp] : ids)
+        {
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+            float score = calculator.CalculateItem(itemId, randomProp, slot);
+            if (score > 0.0f && proto && proto->Class == ITEM_CLASS_ARMOR && preferredArmorType != 0 &&
+                proto->SubClass == preferredArmorType)
+                score *= 3.0f;
+            ranked.push_back({itemId, randomProp, score});
+        }
+
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](SlotPick const& a, SlotPick const& b) { return a.score > b.score; });
+
+        float const scoreRatio = std::clamp(sPlayerbotAIConfig.RandomGearScoreRatio, 0.0f, 1.0f);
+        std::vector<SlotPick> wearable;
+        for (SlotPick const& candidate : ranked)
+        {
+            if (candidate.score <= -1.0f || candidate.score < minScore)
+                break;
+            // The first wearable item has the best score. If that score is 0 or less, the bot uses only that item.
+            if (!wearable.empty() &&
+                (wearable.front().score <= 0.0f || candidate.score < wearable.front().score * scoreRatio))
+                break;
+            // Do the expensive equip checks only on the items that are in the score range.
+            if (!CanEquipItem(sObjectMgr->GetItemTemplate(candidate.itemId)))
+                continue;
+            uint16 dest;
+            if (!CanEquipUnseenItem(slot, dest, candidate.itemId))
+                continue;
+            wearable.push_back(candidate);
+            // A ratio of 1 keeps the first best item, so ties do not add randomness.
+            if (scoreRatio >= 1.0f)
+                break;
+        }
+
+        if (wearable.empty())
+            return {};
+        return wearable[urand(0, uint32(wearable.size()) - 1)];
+    };
+
+    bool handsCollected = false;
+    for (int32 slot : initSlotsOrder)
+    {
+        if (slot == EQUIPMENT_SLOT_TABARD || slot == EQUIPMENT_SLOT_BODY)
+            continue;
+
+        if (level < 50 && (slot == EQUIPMENT_SLOT_TRINKET1 || slot == EQUIPMENT_SLOT_TRINKET2))
+            continue;
+
+        if (level < 30 && (slot == EQUIPMENT_SLOT_NECK || slot == EQUIPMENT_SLOT_HEAD))
+            continue;
+
+        if (level < 20 && (slot == EQUIPMENT_SLOT_FINGER1 || slot == EQUIPMENT_SLOT_FINGER2))
+            continue;
+
+        if (level < 5 && (slot != EQUIPMENT_SLOT_MAINHAND) && (slot != EQUIPMENT_SLOT_OFFHAND) &&
+            (slot != EQUIPMENT_SLOT_FEET) && (slot != EQUIPMENT_SLOT_LEGS) && (slot != EQUIPMENT_SLOT_CHEST) &&
+            (slot != EQUIPMENT_SLOT_RANGED))
+            continue;
+
+        if (slot == EQUIPMENT_SLOT_OFFHAND)
+            continue;
+
+        if (slot == EQUIPMENT_SLOT_MAINHAND)
+        {
+            calculator.SetExcludeResilience(false);
+            if (second_chance)
+            {
+                if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND))
+                    bot->DestroyItem(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND, true);
+                if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
+                    bot->DestroyItem(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND, true);
+            }
+            if (!handsCollected)
+            {
+                collectCandidatesForSlot(EQUIPMENT_SLOT_MAINHAND);
+                collectCandidatesForSlot(EQUIPMENT_SLOT_OFFHAND);
+                handsCollected = true;
+            }
+            selectAndEquipWeaponLoadout(incremental && !second_chance);
+            continue;
+        }
+
+        // Exclude resilience weighting for trinkets
+        bool isTrinketSlot = (slot == EQUIPMENT_SLOT_TRINKET1 || slot == EQUIPMENT_SLOT_TRINKET2);
+        calculator.SetExcludeResilience(isTrinketSlot);
+
+        Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+
+        if (second_chance && oldItem)
+        {
+            bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+        }
+
+        oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+
+        // PvP specs: force TRINKET1 to the best available CC-break trinket.
+        if (slot == EQUIPMENT_SLOT_TRINKET1 && pvpTrinket1 != 0)
+        {
+            if (oldItem)
+            {
+                uint8 bagIndex = oldItem->GetBagSlot();
+                uint8 oldSlot  = oldItem->GetSlot();
+                uint8 dstBag   = NULL_BAG;
+                WorldPacket packet(CMSG_AUTOSTORE_BAG_ITEM, 3);
+                packet << bagIndex << oldSlot << dstBag;
+                WorldPackets::Item::AutoStoreBagItem nicePacket(std::move(packet));
+                nicePacket.Read();
+                bot->GetSession()->HandleAutoStoreBagItemOpcode(nicePacket);
+                oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+                if (oldItem) continue;
+            }
+            uint16 dest;
+            if (CanEquipUnseenItem(slot, dest, pvpTrinket1))
+                bot->EquipNewItem(dest, pvpTrinket1, true);
+            continue;
+        }
+
+        collectCandidatesForSlot(slot);
 
         std::vector<std::pair<uint32, int32>>& ids = items[slot];
         if (ids.empty())
@@ -2721,6 +2952,20 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
                 (slot != EQUIPMENT_SLOT_FEET) && (slot != EQUIPMENT_SLOT_LEGS) && (slot != EQUIPMENT_SLOT_CHEST) &&
                 (slot != EQUIPMENT_SLOT_RANGED))
                 continue;
+
+            if (slot == EQUIPMENT_SLOT_OFFHAND)
+                continue;
+
+            if (slot == EQUIPMENT_SLOT_MAINHAND)
+            {
+                calculator.SetExcludeResilience(false);
+                if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND))
+                    bot->DestroyItem(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND, true);
+                if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
+                    bot->DestroyItem(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND, true);
+                selectAndEquipWeaponLoadout(false);
+                continue;
+            }
 
             // CC-break trinket was force-equipped in the main pass; leave it alone.
             if (slot == EQUIPMENT_SLOT_TRINKET1 && pvpTrinket1 != 0)

@@ -36,6 +36,7 @@
 #include "RandomPlayerbotMgr.h"
 #include "SharedDefines.h"
 #include "StatsWeightCalculator.h"
+#include "WeaponLoadout.h"
 #include "Timer.h"
 #include "TravelMgr.h"
 #include "G3D/Vector2.h"
@@ -359,6 +360,7 @@ uint32 NewRpgBaseAction::BestRewardIndex(Quest const* quest)
                 bestUsage = usage;
         }
         StatsWeightCalculator calc(bot);
+        WeaponLoadout loadout(bot, calc);
         uint32 best = 0;
         float bestScore = 0;
         for (uint8 i = 0; i < quest->GetRewChoiceItemsCount(); ++i)
@@ -371,7 +373,9 @@ uint32 NewRpgBaseAction::BestRewardIndex(Quest const* quest)
                 uint8 rewardSlot = NULL_SLOT;
                 if (rewardProto)
                     rewardSlot = botAI->FindEquipSlot(rewardProto, NULL_SLOT, true);
-                float score = calc.CalculateItem(itemId, 0, rewardSlot);
+                float score = rewardProto && WeaponLoadout::IsHandItem(rewardProto)
+                    ? loadout.EvaluateHandItem(itemId, 0).score
+                    : calc.CalculateItem(itemId, 0, rewardSlot);
                 if (score > bestScore)
                 {
                     bestScore = score;

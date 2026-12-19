@@ -13,6 +13,9 @@
 #include "ItemVisitors.h"
 #include "Playerbots.h"
 #include "StatsWeightCalculator.h"
+#include "WeaponLoadout.h"
+
+#include <unordered_set>
 
 bool BuyAction::Execute(Event event)
 {
@@ -66,6 +69,7 @@ bool BuyAction::Execute(Event event)
             StatsWeightCalculator calculator(bot);
             calculator.SetItemSetBonus(false);
             calculator.SetOverflowPenalty(false);
+            WeaponLoadout loadout(bot, calculator);
 
             // Score each item once; the comparator must be a strict weak ordering, and the old
             // "if either score is 0, compare item level" branch was not.
@@ -73,7 +77,7 @@ bool BuyAction::Execute(Event event)
             for (VendorItem const* vendorItem : m_items_sorted)
             {
                 ItemTemplate const* proto = sObjectMgr->GetItemTemplate(vendorItem->item);
-                itemScores[vendorItem->item] = {calculator.CalculateItem(vendorItem->item),
+                itemScores[vendorItem->item] = {calculator.CalculateItem(vendorItem->item, 0, -1, true),
                                                 proto ? proto->ItemLevel : 0};
             }
 
@@ -88,9 +92,126 @@ bool BuyAction::Execute(Event event)
                 });
 
             std::unordered_map<uint32, float> bestPurchasedItemScore;  // Track best item score per InventoryType
+            std::unordered_set<uint32> prePurchasedItemIds;
+
+            Item* currentMainHand = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+            ItemTemplate const* currentMainProto = currentMainHand ? currentMainHand->GetTemplate() : nullptr;
+            if (currentMainProto && WeaponLoadout::IsTwoHander(currentMainProto) && !bot->CanTitanGrip())
+            {
+                struct VendorHandOffer
+                {
+                    VendorItem* vendorItem;
+                    ItemTemplate const* proto;
+                    float score;
+                };
+
+                std::vector<VendorHandOffer> mainOffers;
+                std::vector<VendorHandOffer> offOffers;
+                for (VendorItem* vendorItem : m_items_sorted)
+                {
+                    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(vendorItem->item);
+                    if (!proto || !WeaponLoadout::IsHandItem(proto))
+                        continue;
+                    if ((proto->InventoryType == INVTYPE_WEAPON ||
+                         proto->InventoryType == INVTYPE_WEAPONMAINHAND) &&
+                        loadout.CanUseInMainHand(proto))
+                    {
+                        mainOffers.push_back({vendorItem, proto,
+                                              loadout.Score(proto->ItemId, 0, EQUIPMENT_SLOT_MAINHAND)});
+                    }
+                    if (loadout.CanUseInOffHand(proto))
+                    {
+                        offOffers.push_back({vendorItem, proto,
+                                             loadout.Score(proto->ItemId, 0, EQUIPMENT_SLOT_OFFHAND)});
+                    }
+                }
+
+                auto offerLess = [](VendorHandOffer const& a, VendorHandOffer const& b)
+                {
+                    return a.score > b.score;
+                };
+                std::sort(mainOffers.begin(), mainOffers.end(), offerLess);
+                std::sort(offOffers.begin(), offOffers.end(), offerLess);
+
+                auto canAffordPair = [&](VendorHandOffer const& mainOffer, VendorHandOffer const& offOffer)
+                {
+                    if (!CanAfford(mainOffer.vendorItem, mainOffer.proto, pCreature) ||
+                        !CanAfford(offOffer.vendorItem, offOffer.proto, pCreature))
+                        return false;
+
+                    uint64 honor = 0;
+                    uint64 arena = 0;
+                    std::unordered_map<uint32, uint64> requiredItems;
+                    auto addExtendedCost = [&](VendorItem const* vendorItem)
+                    {
+                        if (!vendorItem->ExtendedCost)
+                            return true;
+                        ItemExtendedCostEntry const* iece =
+                            sItemExtendedCostStore.LookupEntry(vendorItem->ExtendedCost);
+                        if (!iece)
+                            return false;
+                        honor += iece->reqhonorpoints;
+                        arena += iece->reqarenapoints;
+                        for (uint8 i = 0; i < MAX_ITEM_EXTENDED_COST_REQUIREMENTS; ++i)
+                            if (iece->reqitem[i])
+                                requiredItems[iece->reqitem[i]] += iece->reqitemcount[i];
+                        return true;
+                    };
+                    if (!addExtendedCost(mainOffer.vendorItem) || !addExtendedCost(offOffer.vendorItem))
+                        return false;
+                    if (uint64(bot->GetHonorPoints()) < honor || uint64(bot->GetArenaPoints()) < arena)
+                        return false;
+                    for (auto const& [itemId, count] : requiredItems)
+                        if (!bot->HasItemCount(itemId, uint32(count)))
+                            return false;
+                    return true;
+                };
+
+                float bestPairScore = loadout.ScoreEquippedLoadout() * sPlayerbotAIConfig.EquipUpgradeThreshold;
+                VendorHandOffer const* bestMain = nullptr;
+                VendorHandOffer const* bestOff = nullptr;
+                uint32 const freeMoney = AI_VALUE2(uint32, "free money for", uint32(NeedMoneyFor::gear));
+                for (VendorHandOffer const& mainOffer : mainOffers)
+                {
+                    if (!offOffers.empty() && mainOffer.score + offOffers.front().score <= bestPairScore)
+                        break;
+                    for (VendorHandOffer const& offOffer : offOffers)
+                    {
+                        if (mainOffer.score + offOffer.score <= bestPairScore)
+                            break;
+                        if (mainOffer.proto->ItemId == offOffer.proto->ItemId)
+                            continue;
+                        if (!canAffordPair(mainOffer, offOffer))
+                            continue;
+                        uint32 const mainPrice =
+                            uint32(floor(mainOffer.proto->BuyPrice * bot->GetReputationPriceDiscount(pCreature)));
+                        uint32 const offPrice =
+                            uint32(floor(offOffer.proto->BuyPrice * bot->GetReputationPriceDiscount(pCreature)));
+                        if (uint64(freeMoney) < uint64(mainPrice) + offPrice)
+                            continue;
+                        bestPairScore = mainOffer.score + offOffer.score;
+                        bestMain = &mainOffer;
+                        bestOff = &offOffer;
+                    }
+                }
+
+                if (bestMain && bestOff)
+                {
+                    bool const boughtMain = BuyItem(tItems, vendorguid, bestMain->proto);
+                    bool const boughtOff = BuyItem(tItems, vendorguid, bestOff->proto);
+                    if (boughtMain)
+                        prePurchasedItemIds.insert(bestMain->proto->ItemId);
+                    if (boughtOff)
+                        prePurchasedItemIds.insert(bestOff->proto->ItemId);
+                    if (boughtMain || boughtOff)
+                        botAI->DoSpecificAction("equip upgrades packet action");
+                }
+            }
 
             for (auto& tItem : m_items_sorted)
             {
+                if (prePurchasedItemIds.contains(tItem->item))
+                    continue;
                 uint32 maxPurchases = 1;  // Default to buying once
                 ItemTemplate const* proto = sObjectMgr->GetItemTemplate(tItem->item);
                 if (!proto)
@@ -121,21 +242,31 @@ bool BuyAction::Execute(Event event)
                         break;  // Skip lower-scoring items
                     }
 
-                    // Check the bot's currently equipped item for this slot
-                    uint8 dstSlot = botAI->FindEquipSlot(proto, NULL_SLOT, true);
-                    Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, dstSlot);
-
-                    float oldScore = 0.0f;
-                    if (oldItem)
+                    if (WeaponLoadout::IsHandItem(proto))
                     {
-                        ItemTemplate const* oldItemProto = oldItem->GetTemplate();
-                        if (oldItemProto)
-                            oldScore = calculator.CalculateItem(oldItemProto->ItemId);
+                        WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, 0);
+                        if (!choice.valid || choice.score <= choice.currentScore)
+                            break;
+                        newScore = choice.score;
                     }
+                    else
+                    {
+                        // Check the bot's currently equipped item for this slot
+                        uint8 dstSlot = botAI->FindEquipSlot(proto, NULL_SLOT, true);
+                        Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, dstSlot);
 
-                    // Skip if the bot already has a better or equal item equipped
-                    if (oldScore > newScore)
-                        break;
+                        float oldScore = 0.0f;
+                        if (oldItem)
+                        {
+                            ItemTemplate const* oldItemProto = oldItem->GetTemplate();
+                            if (oldItemProto)
+                                oldScore = calculator.CalculateItem(oldItemProto->ItemId);
+                        }
+
+                        // Skip if the bot already has a better or equal item equipped
+                        if (oldScore > newScore)
+                            break;
+                    }
 
                     uint32 price = proto->BuyPrice;
                     price = uint32(floor(price * bot->GetReputationPriceDiscount(pCreature)));
