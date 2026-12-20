@@ -6,16 +6,6 @@
 
 #include "Nav3DManager.h"
 
-#include "AreaDefines.h"
-#include "DBCStores.h"
-#include "Log.h"
-#include "Map.h"
-#include "Player.h"
-#include "PlayerbotAIConfig.h"
-#include "StringFormat.h"
-#include "Timer.h"
-#include "World.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -27,651 +17,610 @@
 #include <unordered_map>
 #include <vector>
 
+#include "AreaDefines.h"
+#include "DBCStores.h"
+#include "Log.h"
+#include "Map.h"
+#include "Player.h"
+#include "PlayerbotAIConfig.h"
+#include "StringFormat.h"
+#include "Timer.h"
+#include "World.h"
+
 namespace
 {
-    constexpr float kMinCellSize = 0.5f;
-    constexpr float kMaxCellSize = 4.0f;
-    constexpr float kXYPad = 20.0f;
-    constexpr float kZPad = 15.0f;
-    // The grid is sparse (A* only visits reachable cells), so a wider coordinate bound costs
-    // nothing until it is searched. Uldis is ~263 yd in Y and ~171 yd down; at 0.5-yd detail
-    // cells that no longer fits in 512.
-    constexpr int32 kMaxCellsPerAxis = 2048;
-    constexpr int32 kMaxAirCellsPerAxis = 4096;
-    constexpr float kAirCompositeCell = 4.0f;
-    constexpr float kSurfaceMargin = 0.5f;
-    constexpr float kFloorMargin = 0.25f;  // navigability: keep tight tunnel cells connected
-    constexpr float kCapsuleFloorClearance = 0.5f;  // final body clearance
-    constexpr float kTileBodyRadius = 0.5f;  // tile clearance gate (0.25-yd units: 2)
-    constexpr float kHardFloorClearance = -0.05f;  // final path may touch the floor, not pass it
-    constexpr uint32 kNeighborsCardinal = 6;
-    constexpr uint32 kNeighborsEdge = 18;
-    constexpr uint32 kNeighborsFull = 26;
-    constexpr uint32 kHardMaxNodes = 2000000;
-    constexpr uint32 kHardMaxTimeMs = 10000;
-    constexpr uint32 kTimeCheckMask = 0x7F;
-    constexpr float kDuplicateEpsilon = 0.05f;
-    constexpr float kPartialAcceptDistance = 5.0f;  // interaction range
-    constexpr float kEarlyPartialDistance = 2.0f;   // stop as soon as a chest is in reach
-    // A lazy 3D route this dense is a sign the search wandered through a huge open volume.
-    // Reject it before the O(n^2) smoothing and capsule pass can stall the map thread.
-    constexpr size_t kMaxPathPoints = 2000;
-    // Bound the smoothing candidate scan: a full O(n^2) pass over a long cell chain can block
-    // the map thread for minutes. Chunked smoothing still removes most cell stair-stepping.
-    constexpr size_t kMaxSmoothSkip = 64;
-    struct GridNode
-    {
-        int32 X = 0;
-        int32 Y = 0;
-        int32 Z = 0;
-    };
+constexpr float kMinCellSize = 0.5f;
+constexpr float kMaxCellSize = 4.0f;
+constexpr float kXYPad = 20.0f;
+constexpr float kZPad = 15.0f;
+// The grid is sparse (A* only visits reachable cells), so a wider coordinate bound costs
+// nothing until it is searched. Uldis is ~263 yd in Y and ~171 yd down; at 0.5-yd detail
+// cells that no longer fits in 512.
+constexpr int32 kMaxCellsPerAxis = 2048;
+constexpr int32 kMaxAirCellsPerAxis = 4096;
+constexpr float kAirCompositeCell = 4.0f;
+constexpr float kSurfaceMargin = 0.5f;
+constexpr float kFloorMargin = 0.25f;           // navigability: keep tight tunnel cells connected
+constexpr float kCapsuleFloorClearance = 0.5f;  // final body clearance
+constexpr float kTileBodyRadius = 0.5f;         // tile clearance gate (0.25-yd units: 2)
+constexpr float kHardFloorClearance = -0.05f;   // final path may touch the floor, not pass it
+constexpr uint32 kNeighborsCardinal = 6;
+constexpr uint32 kNeighborsEdge = 18;
+constexpr uint32 kNeighborsFull = 26;
+constexpr uint32 kHardMaxNodes = 2000000;
+constexpr uint32 kHardMaxTimeMs = 10000;
+constexpr uint32 kTimeCheckMask = 0x7F;
+constexpr float kDuplicateEpsilon = 0.05f;
+constexpr float kPartialAcceptDistance = 5.0f;  // interaction range
+constexpr float kEarlyPartialDistance = 2.0f;   // stop as soon as a chest is in reach
+// A lazy 3D route this dense is a sign the search wandered through a huge open volume.
+// Reject it before the O(n^2) smoothing and capsule pass can stall the map thread.
+constexpr size_t kMaxPathPoints = 2000;
+// Bound the smoothing candidate scan: a full O(n^2) pass over a long cell chain can block
+// the map thread for minutes. Chunked smoothing still removes most cell stair-stepping.
+constexpr size_t kMaxSmoothSkip = 64;
+struct GridNode
+{
+    int32 X = 0;
+    int32 Y = 0;
+    int32 Z = 0;
+};
 
-    struct NeighborOffset
-    {
-        int8 X = 0;
-        int8 Y = 0;
-        int8 Z = 0;
-        uint8 Axes = 0;
-    };
+struct NeighborOffset
+{
+    int8 X = 0;
+    int8 Y = 0;
+    int8 Z = 0;
+    uint8 Axes = 0;
+};
 
-    bool operator==(GridNode const& left, GridNode const& right)
+bool operator==(GridNode const& left, GridNode const& right)
+{
+    return left.X == right.X && left.Y == right.Y && left.Z == right.Z;
+}
+
+uint64_t Pack(GridNode const& node)
+{
+    return (uint64_t(uint32(node.X)) << 42) | (uint64_t(uint32(node.Y)) << 21) | uint64_t(uint32(node.Z));
+}
+
+struct GridNodeHash
+{
+    size_t operator()(GridNode const& node) const { return std::hash<uint64_t>()(Pack(node)); }
+};
+
+struct NodeState
+{
+    float G = std::numeric_limits<float>::max();
+    float F = std::numeric_limits<float>::max();
+    GridNode Parent;
+    bool Closed = false;
+    bool HasParent = false;
+    int8 Nav = 0;
+};
+
+struct QueueNode
+{
+    float F = 0.0f;
+    float G = 0.0f;
+    GridNode Node;
+};
+
+bool operator>(QueueNode const& left, QueueNode const& right)
+{
+    // Prefer the deeper node on equal f: in a huge open volume most frontier nodes
+    // share nearly the same f, and sinking toward the goal avoids expanding a shell.
+    if (left.F != right.F)
+        return left.F > right.F;
+    return left.G < right.G;
+}
+
+struct Grid
+{
+    Map* MapPtr = nullptr;
+    uint32 Phase = 0;
+    float Cell = 1.0f;
+    float MinX = 0.0f;
+    float MinY = 0.0f;
+    float MinZ = 0.0f;
+    bool RestrictSky = false;
+    bool Air = false;
+    bool AirLos = true;
+    bool PreferUp = false;
+    Nav3DTile const* Tile = nullptr;
+    mutable std::unordered_map<uint64_t, std::shared_ptr<Nav3DTile>> AirTiles;
+    std::shared_ptr<Nav3DTile> SolidTile;
+    int32 SizeX = 0;
+    int32 SizeY = 0;
+    int32 SizeZ = 0;
+
+    Position Center(GridNode const& node) const
     {
-        return left.X == right.X && left.Y == right.Y && left.Z == right.Z;
+        return Position(MinX + (float(node.X) + 0.5f) * Cell, MinY + (float(node.Y) + 0.5f) * Cell,
+                        MinZ + (float(node.Z) + 0.5f) * Cell);
     }
 
-    uint64_t Pack(GridNode const& node)
+    bool Contains(GridNode const& node) const
     {
-        return (uint64_t(uint32(node.X)) << 42) | (uint64_t(uint32(node.Y)) << 21) | uint64_t(uint32(node.Z));
+        return node.X >= 0 && node.Y >= 0 && node.Z >= 0 && node.X < SizeX && node.Y < SizeY && node.Z < SizeZ;
     }
 
-    struct GridNodeHash
+    GridNode Snap(Position const& position) const
     {
-        size_t operator()(GridNode const& node) const { return std::hash<uint64_t>()(Pack(node)); }
-    };
-
-    struct NodeState
-    {
-        float G = std::numeric_limits<float>::max();
-        float F = std::numeric_limits<float>::max();
-        GridNode Parent;
-        bool Closed = false;
-        bool HasParent = false;
-        int8 Nav = 0;
-    };
-
-    struct QueueNode
-    {
-        float F = 0.0f;
-        float G = 0.0f;
-        GridNode Node;
-    };
-
-    bool operator>(QueueNode const& left, QueueNode const& right)
-    {
-        // Prefer the deeper node on equal f: in a huge open volume most frontier nodes
-        // share nearly the same f, and sinking toward the goal avoids expanding a shell.
-        if (left.F != right.F)
-            return left.F > right.F;
-        return left.G < right.G;
+        int32 const x = int32((position.GetPositionX() - MinX) / Cell);
+        int32 const y = int32((position.GetPositionY() - MinY) / Cell);
+        int32 const z = int32((position.GetPositionZ() - MinZ) / Cell);
+        return {std::clamp(x, 0, SizeX - 1), std::clamp(y, 0, SizeY - 1), std::clamp(z, 0, SizeZ - 1)};
     }
+};
 
-    struct Grid
-    {
-        Map* MapPtr = nullptr;
-        uint32 Phase = 0;
-        float Cell = 1.0f;
-        float MinX = 0.0f;
-        float MinY = 0.0f;
-        float MinZ = 0.0f;
-        bool RestrictSky = false;
-        bool Air = false;
-        bool AirLos = true;
-        bool PreferUp = false;
-        Nav3DTile const* Tile = nullptr;
-        mutable std::unordered_map<uint64_t, std::shared_ptr<Nav3DTile>> AirTiles;
-        std::shared_ptr<Nav3DTile> SolidTile;
-        int32 SizeX = 0;
-        int32 SizeY = 0;
-        int32 SizeZ = 0;
+std::shared_ptr<Nav3DTile> ResolveSolidTile(Map* map, Position const& position)
+{
+    if (!map)
+        return nullptr;
 
-        Position Center(GridNode const& node) const
-        {
-            return Position(MinX + (float(node.X) + 0.5f) * Cell, MinY + (float(node.Y) + 0.5f) * Cell,
-                            MinZ + (float(node.Z) + 0.5f) * Cell);
-        }
+    constexpr float gridSize = 533.3333f;
+    uint16 const tileX = uint16(std::max<int32>(0, int32(std::floor(32.0f - position.GetPositionX() / gridSize))));
+    uint16 const tileY = uint16(std::max<int32>(0, int32(std::floor(32.0f - position.GetPositionY() / gridSize))));
+    std::shared_ptr<Nav3DTile> tile = Nav3DManager::Instance().GetTile(map->GetId(), tileX, tileY, Nav3D::MediumWater);
+    if (!tile)
+        return nullptr;
 
-        bool Contains(GridNode const& node) const
-        {
-            return node.X >= 0 && node.Y >= 0 && node.Z >= 0 && node.X < SizeX && node.Y < SizeY &&
-                   node.Z < SizeZ;
-        }
+    Nav3DTileHeader const& header = tile->Header();
+    if (!(header.Flags & Nav3D::FlagHasSolid) || header.GeneratorVersion < 3)
+        return nullptr;
+    return tile;
+}
 
-        GridNode Snap(Position const& position) const
-        {
-            int32 const x = int32((position.GetPositionX() - MinX) / Cell);
-            int32 const y = int32((position.GetPositionY() - MinY) / Cell);
-            int32 const z = int32((position.GetPositionZ() - MinZ) / Cell);
-            return {std::clamp(x, 0, SizeX - 1), std::clamp(y, 0, SizeY - 1),
-                    std::clamp(z, 0, SizeZ - 1)};
-        }
-    };
+// The tile is water-only; cells above the baked water column are air and must not be
+// vetoed. Everything below the top water cell is either navigable water or solid hull.
+bool TileBlocks(Grid const& grid, float x, float y, float z)
+{
+    if (!grid.SolidTile)
+        return false;
 
-    std::shared_ptr<Nav3DTile> ResolveSolidTile(Map* map, Position const& position)
-    {
-        if (!map)
-            return nullptr;
+    Nav3DTileHeader const& header = grid.SolidTile->Header();
+    if (x < header.OriginX || y < header.OriginY || z < header.OriginZ ||
+        x > header.OriginX + float(header.SizeX) * header.CellSize ||
+        y > header.OriginY + float(header.SizeY) * header.CellSize ||
+        z > header.OriginZ + float(header.SizeZ) * header.CellSize)
+        return false;
 
-        constexpr float gridSize = 533.3333f;
-        uint16 const tileX =
-            uint16(std::max<int32>(0, int32(std::floor(32.0f - position.GetPositionX() / gridSize))));
-        uint16 const tileY =
-            uint16(std::max<int32>(0, int32(std::floor(32.0f - position.GetPositionY() / gridSize))));
-        std::shared_ptr<Nav3DTile> tile =
-            Nav3DManager::Instance().GetTile(map->GetId(), tileX, tileY, Nav3D::MediumWater);
-        if (!tile)
-            return nullptr;
+    // The water column ends at the surface; the node just above the top water cell is
+    // still a valid ascent target. Keep a 1-yd surface band out of the solid veto.
+    float const waterLevel = header.OriginZ + float(header.SizeZ) * header.CellSize - 1.0f;
+    if (z >= waterLevel - 1.0f)
+        return false;
 
-        Nav3DTileHeader const& header = tile->Header();
-        if (!(header.Flags & Nav3D::FlagHasSolid) || header.GeneratorVersion < 3)
-            return nullptr;
-        return tile;
-    }
+    return !grid.SolidTile->IsNavigable(x, y, z, kTileBodyRadius);
+}
 
-    // The tile is water-only; cells above the baked water column are air and must not be
-    // vetoed. Everything below the top water cell is either navigable water or solid hull.
-    bool TileBlocks(Grid const& grid, float x, float y, float z)
-    {
-        if (!grid.SolidTile)
-            return false;
-
-        Nav3DTileHeader const& header = grid.SolidTile->Header();
-        if (x < header.OriginX || y < header.OriginY || z < header.OriginZ ||
-            x > header.OriginX + float(header.SizeX) * header.CellSize ||
-            y > header.OriginY + float(header.SizeY) * header.CellSize ||
-            z > header.OriginZ + float(header.SizeZ) * header.CellSize)
-            return false;
-
-        // The water column ends at the surface; the node just above the top water cell is
-        // still a valid ascent target. Keep a 1-yd surface band out of the solid veto.
-        float const waterLevel =
-            header.OriginZ + float(header.SizeZ) * header.CellSize - 1.0f;
-        if (z >= waterLevel - 1.0f)
-            return false;
-
-        return !grid.SolidTile->IsNavigable(x, y, z, kTileBodyRadius);
-    }
-
-    bool SolidTileLineClear(Grid const& grid, G3D::Vector3 const& from, G3D::Vector3 const& to)
-    {
-        if (!grid.SolidTile)
-            return true;
-
-        float const dx = to.x - from.x;
-        float const dy = to.y - from.y;
-        float const dz = to.z - from.z;
-        float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
-        for (int i = 0; i <= steps; ++i)
-        {
-            G3D::Vector3 const point = from + (to - from) * (float(i) / float(steps));
-            if (TileBlocks(grid, point.x, point.y, point.z))
-                return false;
-        }
+bool SolidTileLineClear(Grid const& grid, G3D::Vector3 const& from, G3D::Vector3 const& to)
+{
+    if (!grid.SolidTile)
         return true;
-    }
 
-    float Distance(Position const& left, Position const& right)
+    float const dx = to.x - from.x;
+    float const dy = to.y - from.y;
+    float const dz = to.z - from.z;
+    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
+    for (int i = 0; i <= steps; ++i)
     {
-        float const dx = left.GetPositionX() - right.GetPositionX();
-        float const dy = left.GetPositionY() - right.GetPositionY();
-        float const dz = left.GetPositionZ() - right.GetPositionZ();
-        return std::sqrt(dx * dx + dy * dy + dz * dz);
-    }
-
-    float Distance(G3D::Vector3 const& left, G3D::Vector3 const& right)
-    {
-        float const dx = left.x - right.x;
-        float const dy = left.y - right.y;
-        float const dz = left.z - right.z;
-        return std::sqrt(dx * dx + dy * dy + dz * dz);
-    }
-
-    // Exact 26-connected grid distance: face, edge-diagonal and corner-diagonal costs.
-    // It is a tighter admissible bound than Euclidean distance and matches the edge costs
-    // used by the A* (1 / sqrt(2) / sqrt(3)).
-    float Octile3D(G3D::Vector3 const& from, Position const& to)
-    {
-        float const dx = std::fabs(from.x - to.GetPositionX());
-        float const dy = std::fabs(from.y - to.GetPositionY());
-        float const dz = std::fabs(from.z - to.GetPositionZ());
-        float const high = std::max({dx, dy, dz});
-        float const low = std::min({dx, dy, dz});
-        float const mid = dx + dy + dz - high - low;
-        return (high - mid) + (mid - low) * 1.41421356f + low * 1.73205081f;
-    }
-
-    bool HasFloorClearance(Map* map, uint32 phase, Position const& position, float minClearance)
-    {
-        PositionFullTerrainStatus status;
-        map->GetFullTerrainStatusForPosition(phase, position.GetPositionX(), position.GetPositionY(),
-                                             position.GetPositionZ(), 1.0f, status, {});
-        return status.floorZ > INVALID_HEIGHT &&
-               position.GetPositionZ() - status.floorZ >= minClearance;
-    }
-
-    uint32 Nav3DNeighborCount()
-    {
-        uint32 const configured = sPlayerbotAIConfig.Nav3DNeighbors;
-        if (configured == kNeighborsCardinal || configured == kNeighborsEdge)
-            return configured;
-        return kNeighborsFull;
-    }
-
-    std::vector<NeighborOffset> BuildNeighborOffsets(uint32 mode)
-    {
-        std::vector<NeighborOffset> offsets;
-        for (int32 dx = -1; dx <= 1; ++dx)
-        {
-            for (int32 dy = -1; dy <= 1; ++dy)
-            {
-                for (int32 dz = -1; dz <= 1; ++dz)
-                {
-                    uint8 const axes =
-                        uint8((dx != 0 ? 1 : 0) + (dy != 0 ? 1 : 0) + (dz != 0 ? 1 : 0));
-                    if (!axes)
-                        continue;
-                    if (mode == kNeighborsCardinal && axes != 1)
-                        continue;
-                    if (mode == kNeighborsEdge && axes > 2)
-                        continue;
-                    offsets.push_back(
-                        {static_cast<int8>(dx), static_cast<int8>(dy), static_cast<int8>(dz), axes});
-                }
-            }
-        }
-        return offsets;
-    }
-
-    bool PathFloorSafe(Map* map, uint32 phase, Movement::PointsArray const& path, float minClearance)
-    {
-        if (path.size() < 2)
+        G3D::Vector3 const point = from + (to - from) * (float(i) / float(steps));
+        if (TileBlocks(grid, point.x, point.y, point.z))
             return false;
+    }
+    return true;
+}
 
-        float travelled = 0.0f;
-        for (size_t i = 1; i < path.size(); ++i)
+float Distance(Position const& left, Position const& right)
+{
+    float const dx = left.GetPositionX() - right.GetPositionX();
+    float const dy = left.GetPositionY() - right.GetPositionY();
+    float const dz = left.GetPositionZ() - right.GetPositionZ();
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+float Distance(G3D::Vector3 const& left, G3D::Vector3 const& right)
+{
+    float const dx = left.x - right.x;
+    float const dy = left.y - right.y;
+    float const dz = left.z - right.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// Exact 26-connected grid distance: face, edge-diagonal and corner-diagonal costs.
+// It is a tighter admissible bound than Euclidean distance and matches the edge costs
+// used by the A* (1 / sqrt(2) / sqrt(3)).
+float Octile3D(G3D::Vector3 const& from, Position const& to)
+{
+    float const dx = std::fabs(from.x - to.GetPositionX());
+    float const dy = std::fabs(from.y - to.GetPositionY());
+    float const dz = std::fabs(from.z - to.GetPositionZ());
+    float const high = std::max({dx, dy, dz});
+    float const low = std::min({dx, dy, dz});
+    float const mid = dx + dy + dz - high - low;
+    return (high - mid) + (mid - low) * 1.41421356f + low * 1.73205081f;
+}
+
+bool HasFloorClearance(Map* map, uint32 phase, Position const& position, float minClearance)
+{
+    PositionFullTerrainStatus status;
+    map->GetFullTerrainStatusForPosition(phase, position.GetPositionX(), position.GetPositionY(),
+                                         position.GetPositionZ(), 1.0f, status, {});
+    return status.floorZ > INVALID_HEIGHT && position.GetPositionZ() - status.floorZ >= minClearance;
+}
+
+uint32 Nav3DNeighborCount()
+{
+    uint32 const configured = sPlayerbotAIConfig.Nav3DNeighbors;
+    if (configured == kNeighborsCardinal || configured == kNeighborsEdge)
+        return configured;
+    return kNeighborsFull;
+}
+
+std::vector<NeighborOffset> BuildNeighborOffsets(uint32 mode)
+{
+    std::vector<NeighborOffset> offsets;
+    for (int32 dx = -1; dx <= 1; ++dx)
+    {
+        for (int32 dy = -1; dy <= 1; ++dy)
         {
-            float const distance = Distance(path[i - 1], path[i]);
-            if (distance < 0.001f)
-                continue;
-
-            int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
-            for (int step = 1; step <= steps; ++step)
+            for (int32 dz = -1; dz <= 1; ++dz)
             {
-                float const t = float(step) / float(steps);
-                G3D::Vector3 const point = path[i - 1] + (path[i] - path[i - 1]) * t;
-                travelled += distance / float(steps);
-
-                // The bot may already be slightly embedded in the floor at the start; do not
-                // reject the whole path for the first yard it is trying to climb out of.
-                if (travelled < 1.0f)
+                uint8 const axes = uint8((dx != 0 ? 1 : 0) + (dy != 0 ? 1 : 0) + (dz != 0 ? 1 : 0));
+                if (!axes)
                     continue;
-
-                if (!HasFloorClearance(map, phase, Position(point.x, point.y, point.z), minClearance))
-                    return false;
+                if (mode == kNeighborsCardinal && axes != 1)
+                    continue;
+                if (mode == kNeighborsEdge && axes > 2)
+                    continue;
+                offsets.push_back({static_cast<int8>(dx), static_cast<int8>(dy), static_cast<int8>(dz), axes});
             }
         }
-
-        return true;
     }
+    return offsets;
+}
 
-    bool LineClear(Map* map, uint32 phase, Position const& from, Position const& to)
+bool PathFloorSafe(Map* map, uint32 phase, Movement::PointsArray const& path, float minClearance)
+{
+    if (path.size() < 2)
+        return false;
+
+    float travelled = 0.0f;
+    for (size_t i = 1; i < path.size(); ++i)
     {
-        return map->isInLineOfSight(from.GetPositionX(), from.GetPositionY(), from.GetPositionZ(),
-                                    to.GetPositionX(), to.GetPositionY(), to.GetPositionZ(), phase,
-                                    LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing);
-    }
+        float const distance = Distance(path[i - 1], path[i]);
+        if (distance < 0.001f)
+            continue;
 
-    // WMO floors (wrecks, caves, buildings) need the detailed grid to keep a path through the
-    // real opening. Open water can use a coarser grid: the volume is unobstructed and the
-    // search cost drops by roughly the square of the cell-size ratio.
-    bool NeedsDetailGrid(Map* map, uint32 phase, Position const& position)
-    {
-        float const vmapHeight = map->GetHeight(phase, position.GetPositionX(), position.GetPositionY(),
-                                                position.GetPositionZ(), true);
-        float const terrainHeight = map->GetHeight(phase, position.GetPositionX(), position.GetPositionY(),
-                                                   position.GetPositionZ(), false);
-        // No vmap floor here: open water/terrain, so the coarse grid is safe. A missing terrain
-        // height with a valid vmap floor is a WMO over the void; keep the detailed grid.
-        if (vmapHeight <= INVALID_HEIGHT)
-            return false;
-        if (terrainHeight <= INVALID_HEIGHT)
-            return true;
-        return std::abs(vmapHeight - terrainHeight) > 0.5f;
-    }
-
-    bool IsOpenWaterArea(Map* map, uint32 phase, Position const& position)
-    {
-        uint32 const area = map->GetAreaId(phase, position.GetPositionX(), position.GetPositionY(),
-                                           position.GetPositionZ());
-        auto const& areas = sPlayerbotAIConfig.Nav3DOpenWaterAreas;
-        return std::find(areas.begin(), areas.end(), area) != areas.end();
-    }
-
-    bool LineClear(Map* map, uint32 phase, G3D::Vector3 const& from, G3D::Vector3 const& to)
-    {
-        return map->isInLineOfSight(from.x, from.y, from.z, to.x, to.y, to.z, phase, LINEOFSIGHT_ALL_CHECKS,
-                                    VMAP::ModelIgnoreFlags::Nothing);
-    }
-
-    bool TileLineClear(Nav3DTile const* tile, G3D::Vector3 const& from, G3D::Vector3 const& to,
-                       float radius)
-    {
-        if (!tile)
-            return false;
-
-        float const dx = to.x - from.x;
-        float const dy = to.y - from.y;
-        float const dz = to.z - from.z;
-        float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
-        for (int i = 0; i <= steps; ++i)
+        for (int step = 1; step <= steps; ++step)
         {
-            G3D::Vector3 const point = from + (to - from) * (float(i) / float(steps));
-            if (!tile->IsNavigable(point.x, point.y, point.z, radius))
-                return false;
-        }
-        return true;
-    }
+            float const t = float(step) / float(steps);
+            G3D::Vector3 const point = path[i - 1] + (path[i] - path[i - 1]) * t;
+            travelled += distance / float(steps);
 
-    bool TileLineClearLive(Nav3DTile const* tile, Map* map, uint32 phase, G3D::Vector3 const& from,
-                           G3D::Vector3 const& to)
-    {
-        if (!TileLineClear(tile, from, to, kTileBodyRadius))
-            return false;
-        if (tile->Header().Flags & Nav3D::FlagLiveLos)
-            return LineClear(map, phase, from, to);
-        return true;
-    }
-
-    std::shared_ptr<Nav3DTile> GetAirTileAt(Grid const& grid, float x, float y)
-    {
-        constexpr float gridSize = 533.3333f;
-        int32 const tileX = int32(std::floor(32.0f - x / gridSize));
-        int32 const tileY = int32(std::floor(32.0f - y / gridSize));
-        if (tileX < 0 || tileY < 0 || tileX >= 64 || tileY >= 64)
-            return nullptr;
-        uint64 const key = (uint64(grid.MapPtr->GetId()) << 42) |
-                           (uint64(uint16(tileX)) << 21) | uint64(uint16(tileY));
-        auto const cached = grid.AirTiles.find(key);
-        if (cached != grid.AirTiles.end())
-            return cached->second;
-        std::shared_ptr<Nav3DTile> tile = Nav3DManager::Instance().GetTile(
-            grid.MapPtr->GetId(), uint16(tileX), uint16(tileY), Nav3D::MediumAir);
-        grid.AirTiles.emplace(key, tile);
-        return tile;
-    }
-
-    bool AirTileUsable(Nav3DTile const* tile)
-    {
-        if (!tile)
-            return false;
-        Nav3DTileHeader const& header = tile->Header();
-        return (header.Flags & Nav3D::FlagHasSolid) && header.GeneratorVersion >= 5;
-    }
-
-    bool AirNavigable(Grid const& grid, Position const& position)
-    {
-        std::shared_ptr<Nav3DTile> tile =
-            GetAirTileAt(grid, position.GetPositionX(), position.GetPositionY());
-        if (!AirTileUsable(tile.get()))
-            return false;
-        return tile->IsNavigable(position.GetPositionX(), position.GetPositionY(),
-                                 position.GetPositionZ(), kTileBodyRadius);
-    }
-
-    // A multi-tile edge can cross several air tiles. Sample the same 0.5-yd line the single
-    // tile search uses, choosing the tile by world position at every sample, then run one
-    // VMAP centreline check for the whole edge.
-    bool AirLineClearLive(Grid const& grid, G3D::Vector3 const& from, G3D::Vector3 const& to,
-                          bool liveLos = true)
-    {
-        float const dx = to.x - from.x;
-        float const dy = to.y - from.y;
-        float const dz = to.z - from.z;
-        float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        int const steps = std::max(1, int(std::ceil(distance / 1.0f)));
-        for (int i = 0; i <= steps; ++i)
-        {
-            G3D::Vector3 const point = from + (to - from) * (float(i) / float(steps));
-            std::shared_ptr<Nav3DTile> tile = GetAirTileAt(grid, point.x, point.y);
-            if (!AirTileUsable(tile.get()) ||
-                !tile->IsNavigable(point.x, point.y, point.z, kTileBodyRadius))
-                return false;
-        }
-        return !liveLos || LineClear(grid.MapPtr, grid.Phase, from, to);
-    }
-
-    bool GridLineClear(Grid const& grid, Map* map, uint32 phase, G3D::Vector3 const& from,
-                       G3D::Vector3 const& to)
-    {
-        if (grid.Air)
-            return AirLineClearLive(grid, from, to, grid.AirLos);
-        if (grid.Tile)
-            return TileLineClearLive(grid.Tile, map, phase, from, to);
-        return LineClear(map, phase, from, to) && SolidTileLineClear(grid, from, to);
-    }
-
-    bool GridLineClear(Grid const& grid, Map* map, uint32 phase, Position const& from,
-                       Position const& to)
-    {
-        G3D::Vector3 const fromPoint{from.GetPositionX(), from.GetPositionY(), from.GetPositionZ()};
-        G3D::Vector3 const toPoint{to.GetPositionX(), to.GetPositionY(), to.GetPositionZ()};
-        if (grid.Air)
-            return AirLineClearLive(grid, fromPoint, toPoint, grid.AirLos);
-        if (grid.Tile)
-            return TileLineClearLive(grid.Tile, map, phase, fromPoint, toPoint);
-        return LineClear(map, phase, fromPoint, toPoint) && SolidTileLineClear(grid, fromPoint, toPoint);
-    }
-
-    bool PathCenterLineSafe(Map* map, uint32 phase, Movement::PointsArray const& path)
-    {
-        for (size_t i = 1; i < path.size(); ++i)
-        {
-            if (!LineClear(map, phase, path[i - 1], path[i]))
-                return false;
-        }
-        return true;
-    }
-
-    void RemoveCollinear(Movement::PointsArray& path)
-    {
-        if (path.size() < 3)
-            return;
-
-        Movement::PointsArray result;
-        result.push_back(path.front());
-        for (size_t i = 1; i + 1 < path.size(); ++i)
-        {
-            G3D::Vector3 const& previous = result.back();
-            G3D::Vector3 const& current = path[i];
-            G3D::Vector3 const& next = path[i + 1];
-            G3D::Vector3 const first = current - previous;
-            G3D::Vector3 const second = next - current;
-            if (first.cross(second).squaredLength() <= 1.0e-6f)
+            // The bot may already be slightly embedded in the floor at the start; do not
+            // reject the whole path for the first yard it is trying to climb out of.
+            if (travelled < 1.0f)
                 continue;
-            result.push_back(current);
-        }
-        result.push_back(path.back());
-        path = result;
-    }
 
-    // A swimmer has a body. The planner's single ray can pass while the model clips a wall or
-    // floor, so validate the final path with a short capsule: terrain/floor clearance plus
-    // offset rays at the player radius.
-    bool SegmentClear(Map* map, uint32 phase, G3D::Vector3 const& from, G3D::Vector3 const& to,
-                      float radius)
-    {
-        float const dx = to.x - from.x;
-        float const dy = to.y - from.y;
-        float const dz = to.z - from.z;
-        float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
-
-        static G3D::Vector3 const offsets[] = {
-            {0.5f, 0.0f, 0.0f},   {-0.5f, 0.0f, 0.0f},  {0.0f, 0.5f, 0.0f},
-            {0.0f, -0.5f, 0.0f},  {0.3535f, 0.3535f, 0.0f}, {-0.3535f, 0.3535f, 0.0f},
-            {0.3535f, -0.3535f, 0.0f}, {-0.3535f, -0.3535f, 0.0f},
-            {0.0f, 0.0f, 1.0f},   {0.0f, 0.0f, -1.0f}};
-
-        for (int i = 0; i <= steps; ++i)
-        {
-            float const t = float(i) / float(steps);
-            G3D::Vector3 const point = from + (to - from) * t;
-
-            // floorZ is terrain- and WMO-aware and ignores an outdoor surface above a cave
-            // hollow, so a swimmer below the seabed's outside terrain is not treated as
-            // embedded in it.
-            PositionFullTerrainStatus status;
-            map->GetFullTerrainStatusForPosition(phase, point.x, point.y, point.z, 1.0f, status, {});
-            if (status.floorZ > INVALID_HEIGHT && point.z - status.floorZ < kCapsuleFloorClearance)
+            if (!HasFloorClearance(map, phase, Position(point.x, point.y, point.z), minClearance))
                 return false;
-
-            for (G3D::Vector3 const& offset : offsets)
-            {
-                G3D::Vector3 const probe = point + offset * (radius / 0.5f);
-                if (!map->isInLineOfSight(point.x, point.y, point.z, probe.x, probe.y, probe.z, phase,
-                                          LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
-                    return false;
-            }
         }
-
-        return true;
     }
 
-    bool IsNavigable(Grid const& grid, GridNode const& node, NodeState& state)
+    return true;
+}
+
+bool LineClear(Map* map, uint32 phase, Position const& from, Position const& to)
+{
+    return map->isInLineOfSight(from.GetPositionX(), from.GetPositionY(), from.GetPositionZ(), to.GetPositionX(),
+                                to.GetPositionY(), to.GetPositionZ(), phase, LINEOFSIGHT_ALL_CHECKS,
+                                VMAP::ModelIgnoreFlags::Nothing);
+}
+
+// WMO floors (wrecks, caves, buildings) need the detailed grid to keep a path through the
+// real opening. Open water can use a coarser grid: the volume is unobstructed and the
+// search cost drops by roughly the square of the cell-size ratio.
+bool NeedsDetailGrid(Map* map, uint32 phase, Position const& position)
+{
+    float const vmapHeight =
+        map->GetHeight(phase, position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(), true);
+    float const terrainHeight =
+        map->GetHeight(phase, position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(), false);
+    // No vmap floor here: open water/terrain, so the coarse grid is safe. A missing terrain
+    // height with a valid vmap floor is a WMO over the void; keep the detailed grid.
+    if (vmapHeight <= INVALID_HEIGHT)
+        return false;
+    if (terrainHeight <= INVALID_HEIGHT)
+        return true;
+    return std::abs(vmapHeight - terrainHeight) > 0.5f;
+}
+
+bool IsOpenWaterArea(Map* map, uint32 phase, Position const& position)
+{
+    uint32 const area =
+        map->GetAreaId(phase, position.GetPositionX(), position.GetPositionY(), position.GetPositionZ());
+    auto const& areas = sPlayerbotAIConfig.Nav3DOpenWaterAreas;
+    return std::find(areas.begin(), areas.end(), area) != areas.end();
+}
+
+bool LineClear(Map* map, uint32 phase, G3D::Vector3 const& from, G3D::Vector3 const& to)
+{
+    return map->isInLineOfSight(from.x, from.y, from.z, to.x, to.y, to.z, phase, LINEOFSIGHT_ALL_CHECKS,
+                                VMAP::ModelIgnoreFlags::Nothing);
+}
+
+bool TileLineClear(Nav3DTile const* tile, G3D::Vector3 const& from, G3D::Vector3 const& to, float radius)
+{
+    if (!tile)
+        return false;
+
+    float const dx = to.x - from.x;
+    float const dy = to.y - from.y;
+    float const dz = to.z - from.z;
+    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
+    for (int i = 0; i <= steps; ++i)
     {
-        if (state.Nav != 0)
-            return state.Nav > 0;
+        G3D::Vector3 const point = from + (to - from) * (float(i) / float(steps));
+        if (!tile->IsNavigable(point.x, point.y, point.z, radius))
+            return false;
+    }
+    return true;
+}
 
-        Position const center = grid.Center(node);
-        if (grid.Air)
+bool TileLineClearLive(Nav3DTile const* tile, Map* map, uint32 phase, G3D::Vector3 const& from, G3D::Vector3 const& to)
+{
+    if (!TileLineClear(tile, from, to, kTileBodyRadius))
+        return false;
+    if (tile->Header().Flags & Nav3D::FlagLiveLos)
+        return LineClear(map, phase, from, to);
+    return true;
+}
+
+std::shared_ptr<Nav3DTile> GetAirTileAt(Grid const& grid, float x, float y)
+{
+    constexpr float gridSize = 533.3333f;
+    int32 const tileX = int32(std::floor(32.0f - x / gridSize));
+    int32 const tileY = int32(std::floor(32.0f - y / gridSize));
+    if (tileX < 0 || tileY < 0 || tileX >= 64 || tileY >= 64)
+        return nullptr;
+    uint64 const key = (uint64(grid.MapPtr->GetId()) << 42) | (uint64(uint16(tileX)) << 21) | uint64(uint16(tileY));
+    auto const cached = grid.AirTiles.find(key);
+    if (cached != grid.AirTiles.end())
+        return cached->second;
+    std::shared_ptr<Nav3DTile> tile =
+        Nav3DManager::Instance().GetTile(grid.MapPtr->GetId(), uint16(tileX), uint16(tileY), Nav3D::MediumAir);
+    grid.AirTiles.emplace(key, tile);
+    return tile;
+}
+
+bool AirTileUsable(Nav3DTile const* tile)
+{
+    if (!tile)
+        return false;
+    Nav3DTileHeader const& header = tile->Header();
+    return (header.Flags & Nav3D::FlagHasSolid) && header.GeneratorVersion >= 5;
+}
+
+bool AirNavigable(Grid const& grid, Position const& position)
+{
+    std::shared_ptr<Nav3DTile> tile = GetAirTileAt(grid, position.GetPositionX(), position.GetPositionY());
+    if (!AirTileUsable(tile.get()))
+        return false;
+    return tile->IsNavigable(position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(),
+                             kTileBodyRadius);
+}
+
+// A multi-tile edge can cross several air tiles. Sample the same 0.5-yd line the single
+// tile search uses, choosing the tile by world position at every sample, then run one
+// VMAP centreline check for the whole edge.
+bool AirLineClearLive(Grid const& grid, G3D::Vector3 const& from, G3D::Vector3 const& to, bool liveLos = true)
+{
+    float const dx = to.x - from.x;
+    float const dy = to.y - from.y;
+    float const dz = to.z - from.z;
+    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    int const steps = std::max(1, int(std::ceil(distance / 1.0f)));
+    for (int i = 0; i <= steps; ++i)
+    {
+        G3D::Vector3 const point = from + (to - from) * (float(i) / float(steps));
+        std::shared_ptr<Nav3DTile> tile = GetAirTileAt(grid, point.x, point.y);
+        if (!AirTileUsable(tile.get()) || !tile->IsNavigable(point.x, point.y, point.z, kTileBodyRadius))
+            return false;
+    }
+    return !liveLos || LineClear(grid.MapPtr, grid.Phase, from, to);
+}
+
+bool GridLineClear(Grid const& grid, Map* map, uint32 phase, G3D::Vector3 const& from, G3D::Vector3 const& to)
+{
+    if (grid.Air)
+        return AirLineClearLive(grid, from, to, grid.AirLos);
+    if (grid.Tile)
+        return TileLineClearLive(grid.Tile, map, phase, from, to);
+    return LineClear(map, phase, from, to) && SolidTileLineClear(grid, from, to);
+}
+
+bool GridLineClear(Grid const& grid, Map* map, uint32 phase, Position const& from, Position const& to)
+{
+    G3D::Vector3 const fromPoint{from.GetPositionX(), from.GetPositionY(), from.GetPositionZ()};
+    G3D::Vector3 const toPoint{to.GetPositionX(), to.GetPositionY(), to.GetPositionZ()};
+    if (grid.Air)
+        return AirLineClearLive(grid, fromPoint, toPoint, grid.AirLos);
+    if (grid.Tile)
+        return TileLineClearLive(grid.Tile, map, phase, fromPoint, toPoint);
+    return LineClear(map, phase, fromPoint, toPoint) && SolidTileLineClear(grid, fromPoint, toPoint);
+}
+
+bool PathCenterLineSafe(Map* map, uint32 phase, Movement::PointsArray const& path)
+{
+    for (size_t i = 1; i < path.size(); ++i)
+    {
+        if (!LineClear(map, phase, path[i - 1], path[i]))
+            return false;
+    }
+    return true;
+}
+
+void RemoveCollinear(Movement::PointsArray& path)
+{
+    if (path.size() < 3)
+        return;
+
+    Movement::PointsArray result;
+    result.push_back(path.front());
+    for (size_t i = 1; i + 1 < path.size(); ++i)
+    {
+        G3D::Vector3 const& previous = result.back();
+        G3D::Vector3 const& current = path[i];
+        G3D::Vector3 const& next = path[i + 1];
+        G3D::Vector3 const first = current - previous;
+        G3D::Vector3 const second = next - current;
+        if (first.cross(second).squaredLength() <= 1.0e-6f)
+            continue;
+        result.push_back(current);
+    }
+    result.push_back(path.back());
+    path = result;
+}
+
+// A swimmer has a body. The planner's single ray can pass while the model clips a wall or
+// floor, so validate the final path with a short capsule: terrain/floor clearance plus
+// offset rays at the player radius.
+bool SegmentClear(Map* map, uint32 phase, G3D::Vector3 const& from, G3D::Vector3 const& to, float radius)
+{
+    float const dx = to.x - from.x;
+    float const dy = to.y - from.y;
+    float const dz = to.z - from.z;
+    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    int const steps = std::max(1, int(std::ceil(distance / 0.5f)));
+
+    static G3D::Vector3 const offsets[] = {
+        {0.5f, 0.0f, 0.0f},       {-0.5f, 0.0f, 0.0f},       {0.0f, 0.5f, 0.0f},        {0.0f, -0.5f, 0.0f},
+        {0.3535f, 0.3535f, 0.0f}, {-0.3535f, 0.3535f, 0.0f}, {0.3535f, -0.3535f, 0.0f}, {-0.3535f, -0.3535f, 0.0f},
+        {0.0f, 0.0f, 1.0f},       {0.0f, 0.0f, -1.0f}};
+
+    for (int i = 0; i <= steps; ++i)
+    {
+        float const t = float(i) / float(steps);
+        G3D::Vector3 const point = from + (to - from) * t;
+
+        // floorZ is terrain- and WMO-aware and ignores an outdoor surface above a cave
+        // hollow, so a swimmer below the seabed's outside terrain is not treated as
+        // embedded in it.
+        PositionFullTerrainStatus status;
+        map->GetFullTerrainStatusForPosition(phase, point.x, point.y, point.z, 1.0f, status, {});
+        if (status.floorZ > INVALID_HEIGHT && point.z - status.floorZ < kCapsuleFloorClearance)
+            return false;
+
+        for (G3D::Vector3 const& offset : offsets)
         {
-            bool const navigable = AirNavigable(grid, center);
-            state.Nav = navigable ? 1 : -1;
-            return navigable;
+            G3D::Vector3 const probe = point + offset * (radius / 0.5f);
+            if (!map->isInLineOfSight(point.x, point.y, point.z, probe.x, probe.y, probe.z, phase,
+                                      LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+                return false;
         }
+    }
 
-        if (grid.Tile)
-        {
-            bool const navigable = grid.Tile->IsNavigable(center.GetPositionX(), center.GetPositionY(),
-                                                          center.GetPositionZ(), kTileBodyRadius);
-            state.Nav = navigable ? 1 : -1;
-            return navigable;
-        }
+    return true;
+}
 
-        float const x = center.GetPositionX();
-        float const y = center.GetPositionY();
-        float const z = center.GetPositionZ();
+bool IsNavigable(Grid const& grid, GridNode const& node, NodeState& state)
+{
+    if (state.Nav != 0)
+        return state.Nav > 0;
 
-        LiquidData const liquid = grid.MapPtr->GetLiquidData(grid.Phase, x, y, z, 1.0f, {});
-        bool const hasWater = liquid.Level > INVALID_HEIGHT && liquid.DepthLevel > INVALID_HEIGHT;
-        bool const underWater = grid.MapPtr->IsUnderWater(grid.Phase, x, y, z, 1.0f);
-        bool const inWater = grid.MapPtr->IsInWater(grid.Phase, x, y, z, 1.0f);
-
-        bool navigable = underWater || inWater;
-        if (!navigable)
-        {
-            // Above the water line, or a dry WMO hollow / cave below it. The edge LOS check
-            // is what keeps the search from entering solid geometry.
-            if (!hasWater || z >= liquid.Level - kSurfaceMargin || z >= liquid.DepthLevel + kFloorMargin)
-                navigable = true;
-
-            // The seabed itself: a dry cell below the local water floor is not navigable.
-            if (hasWater && z < liquid.DepthLevel + kFloorMargin)
-                navigable = false;
-        }
-        else if (!sPlayerbotAIConfig.Nav3DSwim)
-        {
-            navigable = false;
-        }
-
-        // A submerged start must not let A* escape into the open sky above the water; dry
-        // cells below the water line (caves, WMO hollows) remain available.
-        if (navigable && grid.RestrictSky && !underWater && !inWater && hasWater &&
-            z > liquid.Level + kSurfaceMargin)
-            navigable = false;
-
-        // A liquid cell is not automatically valid: the seabed, a hull floor, or a cave floor
-        // must actually be below it. This is the hard void guard; the body capsule stays
-        // advisory so hull windows remain reachable. The liquid depth is the cheap floor
-        // source; dry/WMO cells fall back to the terrain query.
-        if (navigable)
-        {
-            bool const floorSafe =
-                hasWater ? (z - liquid.DepthLevel >= kFloorMargin)
-                         : HasFloorClearance(grid.MapPtr, grid.Phase, center, kFloorMargin);
-            if (!floorSafe)
-                navigable = false;
-        }
-
-        if (navigable && TileBlocks(grid, x, y, z))
-            navigable = false;
-
+    Position const center = grid.Center(node);
+    if (grid.Air)
+    {
+        bool const navigable = AirNavigable(grid, center);
         state.Nav = navigable ? 1 : -1;
         return navigable;
     }
 
-    bool FindNearestNavigable(Grid const& grid, Position const& position, GridNode& result,
-                              std::unordered_map<GridNode, NodeState, GridNodeHash>& states)
+    if (grid.Tile)
     {
-        GridNode const snapped = grid.Snap(position);
-        // A flying bot on a bridge/deck should lift off, not snap down through the
-        // deck/rail. Prefer the nearest air cell above before searching below.
-        if (grid.PreferUp)
-        {
-            for (int32 zoff = 0; zoff <= 4; ++zoff)
-            {
-                for (int32 radius = 0; radius <= 2; ++radius)
-                {
-                    for (int32 dx = -radius; dx <= radius; ++dx)
-                    {
-                        for (int32 dy = -radius; dy <= radius; ++dy)
-                        {
-                            if (std::max(std::abs(dx), std::abs(dy)) != radius)
-                                continue;
-                            GridNode const candidate{snapped.X + dx, snapped.Y + dy,
-                                                     snapped.Z + zoff};
-                            if (!grid.Contains(candidate))
-                                continue;
-                            NodeState& state = states[candidate];
-                            if (IsNavigable(grid, candidate, state))
-                            {
-                                result = candidate;
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        bool const navigable = grid.Tile->IsNavigable(center.GetPositionX(), center.GetPositionY(),
+                                                      center.GetPositionZ(), kTileBodyRadius);
+        state.Nav = navigable ? 1 : -1;
+        return navigable;
+    }
 
-        static constexpr int32 preferUpZ[5] = {0, 1, -1, 2, -2};
-        for (int32 radius = 0; radius <= 2; ++radius)
+    float const x = center.GetPositionX();
+    float const y = center.GetPositionY();
+    float const z = center.GetPositionZ();
+
+    LiquidData const liquid = grid.MapPtr->GetLiquidData(grid.Phase, x, y, z, 1.0f, {});
+    bool const hasWater = liquid.Level > INVALID_HEIGHT && liquid.DepthLevel > INVALID_HEIGHT;
+    bool const underWater = grid.MapPtr->IsUnderWater(grid.Phase, x, y, z, 1.0f);
+    bool const inWater = grid.MapPtr->IsInWater(grid.Phase, x, y, z, 1.0f);
+
+    bool navigable = underWater || inWater;
+    if (!navigable)
+    {
+        // Above the water line, or a dry WMO hollow / cave below it. The edge LOS check
+        // is what keeps the search from entering solid geometry.
+        if (!hasWater || z >= liquid.Level - kSurfaceMargin || z >= liquid.DepthLevel + kFloorMargin)
+            navigable = true;
+
+        // The seabed itself: a dry cell below the local water floor is not navigable.
+        if (hasWater && z < liquid.DepthLevel + kFloorMargin)
+            navigable = false;
+    }
+    else if (!sPlayerbotAIConfig.Nav3DSwim)
+    {
+        navigable = false;
+    }
+
+    // A submerged start must not let A* escape into the open sky above the water; dry
+    // cells below the water line (caves, WMO hollows) remain available.
+    if (navigable && grid.RestrictSky && !underWater && !inWater && hasWater && z > liquid.Level + kSurfaceMargin)
+        navigable = false;
+
+    // A liquid cell is not automatically valid: the seabed, a hull floor, or a cave floor
+    // must actually be below it. This is the hard void guard; the body capsule stays
+    // advisory so hull windows remain reachable. The liquid depth is the cheap floor
+    // source; dry/WMO cells fall back to the terrain query.
+    if (navigable)
+    {
+        bool const floorSafe = hasWater ? (z - liquid.DepthLevel >= kFloorMargin)
+                                        : HasFloorClearance(grid.MapPtr, grid.Phase, center, kFloorMargin);
+        if (!floorSafe)
+            navigable = false;
+    }
+
+    if (navigable && TileBlocks(grid, x, y, z))
+        navigable = false;
+
+    state.Nav = navigable ? 1 : -1;
+    return navigable;
+}
+
+bool FindNearestNavigable(Grid const& grid, Position const& position, GridNode& result,
+                          std::unordered_map<GridNode, NodeState, GridNodeHash>& states)
+{
+    GridNode const snapped = grid.Snap(position);
+    // A flying bot on a bridge/deck should lift off, not snap down through the
+    // deck/rail. Prefer the nearest air cell above before searching below.
+    if (grid.PreferUp)
+    {
+        for (int32 zoff = 0; zoff <= 4; ++zoff)
         {
-            for (int32 dx = -radius; dx <= radius; ++dx)
+            for (int32 radius = 0; radius <= 2; ++radius)
             {
-                for (int32 dy = -radius; dy <= radius; ++dy)
+                for (int32 dx = -radius; dx <= radius; ++dx)
                 {
-                    for (int32 zi = 0; zi < 5; ++zi)
+                    for (int32 dy = -radius; dy <= radius; ++dy)
                     {
-                        int32 const dz = grid.PreferUp ? preferUpZ[zi] : (zi - 2);
-                        if (std::max({std::abs(dx), std::abs(dy), std::abs(dz)}) != radius)
+                        if (std::max(std::abs(dx), std::abs(dy)) != radius)
                             continue;
-
-                        GridNode const candidate{snapped.X + dx, snapped.Y + dy, snapped.Z + dz};
+                        GridNode const candidate{snapped.X + dx, snapped.Y + dy, snapped.Z + zoff};
                         if (!grid.Contains(candidate))
                             continue;
-
                         NodeState& state = states[candidate];
                         if (IsNavigable(grid, candidate, state))
                         {
@@ -682,185 +631,211 @@ namespace
                 }
             }
         }
-
-        return false;
     }
 
-    bool BuildPath(Grid const& grid, std::unordered_map<GridNode, NodeState, GridNodeHash> const& states,
-                   GridNode const& startNode, GridNode const& goalNode, Position const& start,
-                   Position const& goal, bool partial, Movement::PointsArray& path, Nav3DResult& result)
+    static constexpr int32 preferUpZ[5] = {0, 1, -1, 2, -2};
+    for (int32 radius = 0; radius <= 2; ++radius)
     {
-        Movement::PointsArray raw;
-        GridNode current = goalNode;
-        while (true)
+        for (int32 dx = -radius; dx <= radius; ++dx)
         {
-            Position const center = grid.Center(current);
-            raw.push_back({center.GetPositionX(), center.GetPositionY(), center.GetPositionZ()});
-
-            if (current == startNode)
-                break;
-
-            auto const it = states.find(current);
-            if (it == states.end() || !it->second.HasParent)
-                return false;
-
-            current = it->second.Parent;
-        }
-        std::reverse(raw.begin(), raw.end());
-
-        Movement::PointsArray points;
-        auto const appendUnique = [&points](G3D::Vector3 const& point)
-        {
-            if (points.empty() || Distance(points.back(), point) > kDuplicateEpsilon)
-                points.push_back(point);
-        };
-
-        appendUnique({start.GetPositionX(), start.GetPositionY(), start.GetPositionZ()});
-        for (G3D::Vector3 const& point : raw)
-            appendUnique(point);
-
-        if (partial)
-        {
-            Position const partialCenter = grid.Center(goalNode);
-            appendUnique({partialCenter.GetPositionX(), partialCenter.GetPositionY(), partialCenter.GetPositionZ()});
-        }
-        else
-        {
-            appendUnique({goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ()});
-        }
-
-        if (points.size() > kMaxPathPoints)
-            return false;
-
-        // Smooth with a single ray per candidate: the capsule test is far too expensive to run
-        // inside the O(n^2) candidate scan. The smoothed path is validated once below; if the
-        // swimmer's body still clips, fall back to the raw cell chain, which hugs the A* route.
-        path.clear();
-        path.push_back(points.front());
-        size_t index = 0;
-        while (index + 1 < points.size())
-        {
-            size_t best = index + 1;
-            size_t const last = points.size() - 1;
-            size_t const maxCandidate = std::min(last, index + kMaxSmoothSkip);
-            for (size_t candidate = maxCandidate; candidate > index + 1; --candidate)
+            for (int32 dy = -radius; dy <= radius; ++dy)
             {
-                if (GridLineClear(grid, grid.MapPtr, grid.Phase, points[index], points[candidate]))
+                for (int32 zi = 0; zi < 5; ++zi)
                 {
-                    best = candidate;
-                    break;
-                }
-            }
+                    int32 const dz = grid.PreferUp ? preferUpZ[zi] : (zi - 2);
+                    if (std::max({std::abs(dx), std::abs(dy), std::abs(dz)}) != radius)
+                        continue;
 
-            path.push_back(points[best]);
-            index = best;
-        }
+                    GridNode const candidate{snapped.X + dx, snapped.Y + dy, snapped.Z + dz};
+                    if (!grid.Contains(candidate))
+                        continue;
 
-        // An air path starts and ends on the ground, which is below the first baked air cell
-        // (the bake keeps the body half-height out of the floor). The lift off and the final
-        // descent are vertical ground-contact edges, so validate those two edges with map LOS
-        // instead of the tile body band. Longer endpoint edges still use the tile volume.
-        auto const edgeClear = [&grid](G3D::Vector3 const& from, G3D::Vector3 const& to,
-                                       bool endpointEdge)
-        {
-            bool const airPath =
-                grid.Air || (grid.Tile && (grid.Tile->Header().Medium == Nav3D::MediumAir ||
-                                            grid.Tile->Header().Medium == Nav3D::MediumAirDetail));
-            if (endpointEdge)
-            {
-                float const dx = to.x - from.x;
-                float const dy = to.y - from.y;
-                if (dx * dx + dy * dy <= 64.0f)
-                {
-                    if (LineClear(grid.MapPtr, grid.Phase, from, to))
+                    NodeState& state = states[candidate];
+                    if (IsNavigable(grid, candidate, state))
+                    {
+                        result = candidate;
                         return true;
-                    // A flying bot can lift off/land through the short solid band that the
-                    // air tile keeps under its feet. Do not let a bridge rail/deck GO veto
-                    // the first/last vertical contact edge; every other edge still gets
-                    // full Map LOS.
-                    if (airPath)
-                        return true;
+                    }
                 }
             }
-            if (grid.Air)
-                return AirLineClearLive(grid, from, to);
-            return TileLineClearLive(grid.Tile, grid.MapPtr, grid.Phase, from, to);
-        };
-
-        bool capsuleClear = path.size() >= 2;
-        if (grid.Air || grid.Tile)
-        {
-            for (size_t i = 1; capsuleClear && i < path.size(); ++i)
-            {
-                bool const endpointEdge = i == 1 || i + 1 == path.size();
-                capsuleClear = edgeClear(path[i - 1], path[i], endpointEdge);
-            }
         }
-        else
-        {
-            for (size_t i = 1; capsuleClear && i < path.size(); ++i)
-                capsuleClear = SegmentClear(grid.MapPtr, grid.Phase, path[i - 1], path[i], 0.5f);
-        }
-
-        if (!capsuleClear)
-            path = points;
-
-        RemoveCollinear(path);
-
-        // The capsule is advisory for a hull window, but the floor and centreline are not.
-        // A path that dives below the seabed or passes through a wall must never be followed.
-        bool pathSafe = false;
-        if (grid.Air || grid.Tile)
-        {
-            pathSafe = path.size() >= 2;
-            for (size_t i = 1; pathSafe && i < path.size(); ++i)
-            {
-                bool const endpointEdge = i == 1 || i + 1 == path.size();
-                pathSafe = edgeClear(path[i - 1], path[i], endpointEdge);
-            }
-        }
-        else
-            pathSafe = PathFloorSafe(grid.MapPtr, grid.Phase, path, kHardFloorClearance) &&
-                       PathCenterLineSafe(grid.MapPtr, grid.Phase, path);
-
-        if (!pathSafe)
-        {
-            RemoveCollinear(points);
-            bool rawSafe = false;
-            if (grid.Air || grid.Tile)
-            {
-                rawSafe = points.size() >= 2;
-                for (size_t i = 1; rawSafe && i < points.size(); ++i)
-                {
-                    bool const endpointEdge = i == 1 || i + 1 == points.size();
-                    rawSafe = edgeClear(points[i - 1], points[i], endpointEdge);
-                }
-            }
-            else
-                rawSafe = PathFloorSafe(grid.MapPtr, grid.Phase, points, kHardFloorClearance) &&
-                          PathCenterLineSafe(grid.MapPtr, grid.Phase, points);
-
-            if (!rawSafe)
-            {
-                LOG_DEBUG("playerbots",
-                          "nav3d path rejected: floor or centreline unsafe (path={}, raw={})",
-                          path.size(), points.size());
-                return false;
-            }
-
-            path = points;
-        }
-
-        if (path.size() < 2)
-            return false;
-
-        result.Length = 0.0f;
-        for (size_t i = 1; i < path.size(); ++i)
-            result.Length += Distance(path[i - 1], path[i]);
-
-        return true;
     }
+
+    return false;
 }
+
+bool BuildPath(Grid const& grid, std::unordered_map<GridNode, NodeState, GridNodeHash> const& states,
+               GridNode const& startNode, GridNode const& goalNode, Position const& start, Position const& goal,
+               bool partial, Movement::PointsArray& path, Nav3DResult& result)
+{
+    Movement::PointsArray raw;
+    GridNode current = goalNode;
+    while (true)
+    {
+        Position const center = grid.Center(current);
+        raw.push_back({center.GetPositionX(), center.GetPositionY(), center.GetPositionZ()});
+
+        if (current == startNode)
+            break;
+
+        auto const it = states.find(current);
+        if (it == states.end() || !it->second.HasParent)
+            return false;
+
+        current = it->second.Parent;
+    }
+    std::reverse(raw.begin(), raw.end());
+
+    Movement::PointsArray points;
+    auto const appendUnique = [&points](G3D::Vector3 const& point)
+    {
+        if (points.empty() || Distance(points.back(), point) > kDuplicateEpsilon)
+            points.push_back(point);
+    };
+
+    appendUnique({start.GetPositionX(), start.GetPositionY(), start.GetPositionZ()});
+    for (G3D::Vector3 const& point : raw)
+        appendUnique(point);
+
+    if (partial)
+    {
+        Position const partialCenter = grid.Center(goalNode);
+        appendUnique({partialCenter.GetPositionX(), partialCenter.GetPositionY(), partialCenter.GetPositionZ()});
+    }
+    else
+    {
+        appendUnique({goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ()});
+    }
+
+    if (points.size() > kMaxPathPoints)
+        return false;
+
+    // Smooth with a single ray per candidate: the capsule test is far too expensive to run
+    // inside the O(n^2) candidate scan. The smoothed path is validated once below; if the
+    // swimmer's body still clips, fall back to the raw cell chain, which hugs the A* route.
+    path.clear();
+    path.push_back(points.front());
+    size_t index = 0;
+    while (index + 1 < points.size())
+    {
+        size_t best = index + 1;
+        size_t const last = points.size() - 1;
+        size_t const maxCandidate = std::min(last, index + kMaxSmoothSkip);
+        for (size_t candidate = maxCandidate; candidate > index + 1; --candidate)
+        {
+            if (GridLineClear(grid, grid.MapPtr, grid.Phase, points[index], points[candidate]))
+            {
+                best = candidate;
+                break;
+            }
+        }
+
+        path.push_back(points[best]);
+        index = best;
+    }
+
+    // An air path starts and ends on the ground, which is below the first baked air cell
+    // (the bake keeps the body half-height out of the floor). The lift off and the final
+    // descent are vertical ground-contact edges, so validate those two edges with map LOS
+    // instead of the tile body band. Longer endpoint edges still use the tile volume.
+    auto const edgeClear = [&grid](G3D::Vector3 const& from, G3D::Vector3 const& to, bool endpointEdge)
+    {
+        bool const airPath = grid.Air || (grid.Tile && (grid.Tile->Header().Medium == Nav3D::MediumAir ||
+                                                        grid.Tile->Header().Medium == Nav3D::MediumAirDetail));
+        if (endpointEdge)
+        {
+            float const dx = to.x - from.x;
+            float const dy = to.y - from.y;
+            if (dx * dx + dy * dy <= 64.0f)
+            {
+                if (LineClear(grid.MapPtr, grid.Phase, from, to))
+                    return true;
+                // A flying bot can lift off/land through the short solid band that the
+                // air tile keeps under its feet. Do not let a bridge rail/deck GO veto
+                // the first/last vertical contact edge; every other edge still gets
+                // full Map LOS.
+                if (airPath)
+                    return true;
+            }
+        }
+        if (grid.Air)
+            return AirLineClearLive(grid, from, to);
+        return TileLineClearLive(grid.Tile, grid.MapPtr, grid.Phase, from, to);
+    };
+
+    bool capsuleClear = path.size() >= 2;
+    if (grid.Air || grid.Tile)
+    {
+        for (size_t i = 1; capsuleClear && i < path.size(); ++i)
+        {
+            bool const endpointEdge = i == 1 || i + 1 == path.size();
+            capsuleClear = edgeClear(path[i - 1], path[i], endpointEdge);
+        }
+    }
+    else
+    {
+        for (size_t i = 1; capsuleClear && i < path.size(); ++i)
+            capsuleClear = SegmentClear(grid.MapPtr, grid.Phase, path[i - 1], path[i], 0.5f);
+    }
+
+    if (!capsuleClear)
+        path = points;
+
+    RemoveCollinear(path);
+
+    // The capsule is advisory for a hull window, but the floor and centreline are not.
+    // A path that dives below the seabed or passes through a wall must never be followed.
+    bool pathSafe = false;
+    if (grid.Air || grid.Tile)
+    {
+        pathSafe = path.size() >= 2;
+        for (size_t i = 1; pathSafe && i < path.size(); ++i)
+        {
+            bool const endpointEdge = i == 1 || i + 1 == path.size();
+            pathSafe = edgeClear(path[i - 1], path[i], endpointEdge);
+        }
+    }
+    else
+        pathSafe = PathFloorSafe(grid.MapPtr, grid.Phase, path, kHardFloorClearance) &&
+                   PathCenterLineSafe(grid.MapPtr, grid.Phase, path);
+
+    if (!pathSafe)
+    {
+        RemoveCollinear(points);
+        bool rawSafe = false;
+        if (grid.Air || grid.Tile)
+        {
+            rawSafe = points.size() >= 2;
+            for (size_t i = 1; rawSafe && i < points.size(); ++i)
+            {
+                bool const endpointEdge = i == 1 || i + 1 == points.size();
+                rawSafe = edgeClear(points[i - 1], points[i], endpointEdge);
+            }
+        }
+        else
+            rawSafe = PathFloorSafe(grid.MapPtr, grid.Phase, points, kHardFloorClearance) &&
+                      PathCenterLineSafe(grid.MapPtr, grid.Phase, points);
+
+        if (!rawSafe)
+        {
+            LOG_DEBUG("playerbots", "nav3d path rejected: floor or centreline unsafe (path={}, raw={})", path.size(),
+                      points.size());
+            return false;
+        }
+
+        path = points;
+    }
+
+    if (path.size() < 2)
+        return false;
+
+    result.Length = 0.0f;
+    for (size_t i = 1; i < path.size(); ++i)
+        result.Length += Distance(path[i - 1], path[i]);
+
+    return true;
+}
+}  // namespace
 
 Nav3DManager& Nav3DManager::Instance()
 {
@@ -875,10 +850,8 @@ bool Nav3DManager::FindPathTile(Map* map, uint32 phase, Position const& start, P
         return false;
 
     constexpr float gridSize = 533.3333f;
-    uint16 const tileX =
-        uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionX() / gridSize))));
-    uint16 const tileY =
-        uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionY() / gridSize))));
+    uint16 const tileX = uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionX() / gridSize))));
+    uint16 const tileY = uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionY() / gridSize))));
     std::shared_ptr<Nav3DTile> tile = GetTile(map->GetId(), tileX, tileY, Nav3D::MediumWater);
     if (!tile)
         return false;
@@ -909,9 +882,8 @@ bool Nav3DManager::FindPathTile(Map* map, uint32 phase, Position const& start, P
     return true;
 }
 
-bool Nav3DManager::RefineDetailPath(Map* map, uint32 phase, Nav3DTile const* tile,
-                                    Movement::PointsArray const& coarse, Movement::PointsArray& path,
-                                    Nav3DResult& result)
+bool Nav3DManager::RefineDetailPath(Map* map, uint32 phase, Nav3DTile const* tile, Movement::PointsArray const& coarse,
+                                    Movement::PointsArray& path, Nav3DResult& result)
 {
     result = {};
     path.clear();
@@ -948,9 +920,8 @@ bool Nav3DManager::RefineDetailPath(Map* map, uint32 phase, Nav3DTile const* til
 
         Nav3DResult legResult;
         Movement::PointsArray legPath;
-        if (!FindPathDirected(map, phase, Position(from.x, from.y, from.z),
-                              Position(to.x, to.y, to.z), legPath, legResult, tile, false, 0.0f,
-                              &bounds))
+        if (!FindPathDirected(map, phase, Position(from.x, from.y, from.z), Position(to.x, to.y, to.z), legPath,
+                              legResult, tile, false, 0.0f, &bounds))
             return false;
 
         for (G3D::Vector3 const& point : legPath)
@@ -981,14 +952,11 @@ bool Nav3DManager::FindPathAir(Map* map, uint32 phase, Position const& start, Po
         return false;
 
     constexpr float gridSize = 533.3333f;
-    uint16 const tileX =
-        uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionX() / gridSize))));
-    uint16 const tileY =
-        uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionY() / gridSize))));
+    uint16 const tileX = uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionX() / gridSize))));
+    uint16 const tileY = uint16(std::max<int32>(0, int32(std::floor(32.0f - start.GetPositionY() / gridSize))));
     // Prefer a local 1-yd air-detail tile (WMO/cave corridors) when both endpoints
     // are inside its box. The 4-yd full tile and composite search remain the fallback.
-    std::shared_ptr<Nav3DTile> detail = GetTile(map->GetId(), tileX, tileY,
-                                                Nav3D::MediumAirDetail);
+    std::shared_ptr<Nav3DTile> detail = GetTile(map->GetId(), tileX, tileY, Nav3D::MediumAirDetail);
     if (detail)
     {
         Nav3DTileHeader const& header = detail->Header();
@@ -999,10 +967,9 @@ bool Nav3DManager::FindPathAir(Map* map, uint32 phase, Position const& start, Po
             float const maxZ = header.OriginZ + float(header.SizeZ) * header.CellSize;
             auto const inside = [&header, maxX, maxY, maxZ](Position const& position)
             {
-                return position.GetPositionX() >= header.OriginX &&
-                       position.GetPositionX() <= maxX && position.GetPositionY() >= header.OriginY &&
-                       position.GetPositionY() <= maxY && position.GetPositionZ() >= header.OriginZ &&
-                       position.GetPositionZ() <= maxZ;
+                return position.GetPositionX() >= header.OriginX && position.GetPositionX() <= maxX &&
+                       position.GetPositionY() >= header.OriginY && position.GetPositionY() <= maxY &&
+                       position.GetPositionZ() >= header.OriginZ && position.GetPositionZ() <= maxZ;
             };
             if (inside(start) && inside(goal))
             {
@@ -1017,13 +984,12 @@ bool Nav3DManager::FindPathAir(Map* map, uint32 phase, Position const& start, Po
                 bool detailFound = false;
                 if (needsCoarse)
                 {
-                    detailFound = FindPathDirected(map, phase, start, goal, detailPath, detailResult,
-                                                   detail.get(), false, coarseCell);
+                    detailFound = FindPathDirected(map, phase, start, goal, detailPath, detailResult, detail.get(),
+                                                   false, coarseCell);
                     LOG_DEBUG("playerbots",
                               "nav3d detail coarse map {} found={} points={} ms={} nodes={} expanded={} best={:.1f}",
-                              map->GetId(), detailFound ? 1 : 0, detailPath.size(),
-                              detailResult.ElapsedMs, detailResult.Nodes, detailResult.Expanded,
-                              detailResult.BestDistance);
+                              map->GetId(), detailFound ? 1 : 0, detailPath.size(), detailResult.ElapsedMs,
+                              detailResult.Nodes, detailResult.Expanded, detailResult.BestDistance);
                     if (detailFound)
                     {
                         Movement::PointsArray refined;
@@ -1035,39 +1001,36 @@ bool Nav3DManager::FindPathAir(Map* map, uint32 phase, Position const& start, Po
                             detailResult.CellSize = header.CellSize;
                             LOG_DEBUG("playerbots",
                                       "nav3d detail refined map {} points={} len={:.1f} ms={} nodes={} expanded={}",
-                                      map->GetId(), detailPath.size(), detailResult.Length,
-                                      detailResult.ElapsedMs, detailResult.Nodes, detailResult.Expanded);
+                                      map->GetId(), detailPath.size(), detailResult.Length, detailResult.ElapsedMs,
+                                      detailResult.Nodes, detailResult.Expanded);
                         }
                         else
                         {
                             detailResult.CellSize = coarseCell;
-                            LOG_DEBUG("playerbots",
-                                      "nav3d detail refine failed map {}; using coarse path",
+                            LOG_DEBUG("playerbots", "nav3d detail refine failed map {}; using coarse path",
                                       map->GetId());
                         }
                     }
                 }
                 else
                 {
-                    detailFound = FindPathDirected(map, phase, start, goal, detailPath, detailResult,
-                                                   detail.get());
+                    detailFound = FindPathDirected(map, phase, start, goal, detailPath, detailResult, detail.get());
                 }
                 LOG_DEBUG("playerbots",
                           "nav3d detail map {} start=({:.1f},{:.1f},{:.1f}) goal=({:.1f},{:.1f},{:.1f}) "
                           "found={} points={} ms={} nodes={} expanded={} best={:.1f}",
                           map->GetId(), start.GetPositionX(), start.GetPositionY(), start.GetPositionZ(),
-                          goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ(),
-                          detailFound ? 1 : 0, detailPath.size(), detailResult.ElapsedMs,
-                          detailResult.Nodes, detailResult.Expanded, detailResult.BestDistance);
+                          goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ(), detailFound ? 1 : 0,
+                          detailPath.size(), detailResult.ElapsedMs, detailResult.Nodes, detailResult.Expanded,
+                          detailResult.BestDistance);
                 LOG_DEBUG("playerbots", "nav3d detail best=({:.1f},{:.1f},{:.1f}) goal=({:.1f},{:.1f},{:.1f})",
-                          detailResult.BestX, detailResult.BestY, detailResult.BestZ,
-                          goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ());
+                          detailResult.BestX, detailResult.BestY, detailResult.BestZ, goal.GetPositionX(),
+                          goal.GetPositionY(), goal.GetPositionZ());
                 if (detailFound)
                 {
                     path = std::move(detailPath);
                     result = detailResult;
-                    result.CellSize = detailResult.CellSize > 0.0f ? detailResult.CellSize
-                                                                   : header.CellSize;
+                    result.CellSize = detailResult.CellSize > 0.0f ? detailResult.CellSize : header.CellSize;
                     return true;
                 }
             }
@@ -1136,8 +1099,7 @@ bool Nav3DManager::FindPathAir(Map* map, uint32 phase, Position const& start, Po
         G3D::Vector3 const b{start.GetPositionX(), start.GetPositionY(), cruise};
         G3D::Vector3 const c{goal.GetPositionX(), goal.GetPositionY(), cruise};
         G3D::Vector3 const d{goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ()};
-        if (!LineClear(map, phase, a, b) || !LineClear(map, phase, b, c) ||
-            !LineClear(map, phase, c, d))
+        if (!LineClear(map, phase, a, b) || !LineClear(map, phase, b, c) || !LineClear(map, phase, c, d))
             continue;
 
         path = {a, b, c, d};
@@ -1176,8 +1138,8 @@ bool Nav3DManager::FindPath(Map* map, uint32 phase, Position const& start, Posit
             return true;
         }
 
-        LOG_DEBUG("playerbots", "nav3d tile miss map {} start=({:.2f},{:.2f},{:.2f}); lazy fallback",
-                  map->GetId(), start.GetPositionX(), start.GetPositionY(), start.GetPositionZ());
+        LOG_DEBUG("playerbots", "nav3d tile miss map {} start=({:.2f},{:.2f},{:.2f}); lazy fallback", map->GetId(),
+                  start.GetPositionX(), start.GetPositionY(), start.GetPositionZ());
     }
 
     if (FindPathDirected(map, phase, start, goal, path, result))
@@ -1203,9 +1165,8 @@ bool Nav3DManager::FindPath(Map* map, uint32 phase, Position const& start, Posit
 }
 
 bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& start, Position const& goal,
-                                    Movement::PointsArray& path, Nav3DResult& result,
-                                    Nav3DTile const* tile, bool airComposite,
-                                    float overrideCellSize, Nav3DSearchBounds const* bounds)
+                                    Movement::PointsArray& path, Nav3DResult& result, Nav3DTile const* tile,
+                                    bool airComposite, float overrideCellSize, Nav3DSearchBounds const* bounds)
 {
     result = {};
     path.clear();
@@ -1233,9 +1194,7 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
         grid.PreferUp = header.Medium == Nav3D::MediumAir || header.Medium == Nav3D::MediumAirDetail;
 
         auto const alignDown = [searchCell](float value, float origin)
-        {
-            return origin + std::floor((value - origin) / searchCell) * searchCell;
-        };
+        { return origin + std::floor((value - origin) / searchCell) * searchCell; };
 
         if (header.Medium == Nav3D::MediumAirDetail)
         {
@@ -1261,21 +1220,15 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
             // Align the search grid to the tile cell centres. Otherwise a node centre is offset
             // from the baked cell it samples, and a one-cell-wide hull window can fall between
             // the goal node and the tile, making a navigable window look unreachable.
-            grid.MinX = alignDown(std::max(header.OriginX,
-                                           std::min(start.GetPositionX(), goal.GetPositionX()) - kXYPad),
-                                  header.OriginX);
-            grid.MinY = alignDown(std::max(header.OriginY,
-                                           std::min(start.GetPositionY(), goal.GetPositionY()) - kXYPad),
-                                  header.OriginY);
-            grid.MinZ = alignDown(std::max(header.OriginZ,
-                                           std::min(start.GetPositionZ(), goal.GetPositionZ()) - kZPad),
+            grid.MinX = alignDown(
+                std::max(header.OriginX, std::min(start.GetPositionX(), goal.GetPositionX()) - kXYPad), header.OriginX);
+            grid.MinY = alignDown(
+                std::max(header.OriginY, std::min(start.GetPositionY(), goal.GetPositionY()) - kXYPad), header.OriginY);
+            grid.MinZ = alignDown(std::max(header.OriginZ, std::min(start.GetPositionZ(), goal.GetPositionZ()) - kZPad),
                                   header.OriginZ);
-            float const maxX = std::min(tileMaxX,
-                                        std::max(start.GetPositionX(), goal.GetPositionX()) + kXYPad);
-            float const maxY = std::min(tileMaxY,
-                                        std::max(start.GetPositionY(), goal.GetPositionY()) + kXYPad);
-            float const maxZ = std::min(tileMaxZ,
-                                        std::max(start.GetPositionZ(), goal.GetPositionZ()) + kZPad);
+            float const maxX = std::min(tileMaxX, std::max(start.GetPositionX(), goal.GetPositionX()) + kXYPad);
+            float const maxY = std::min(tileMaxY, std::max(start.GetPositionY(), goal.GetPositionY()) + kXYPad);
+            float const maxZ = std::min(tileMaxZ, std::max(start.GetPositionZ(), goal.GetPositionZ()) + kZPad);
             grid.SizeX = std::max(1, int32(std::ceil((maxX - grid.MinX) / searchCell)));
             grid.SizeY = std::max(1, int32(std::ceil((maxY - grid.MinY) / searchCell)));
             grid.SizeZ = std::max(1, int32(std::ceil((maxZ - grid.MinZ) / searchCell)));
@@ -1315,22 +1268,19 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
         minZ = std::max(-1000.0f, minZ);
         maxZ = std::min(4000.0f, maxZ);
 
-        auto const alignDown = [](float value)
-        { return std::floor(value / kAirCompositeCell) * kAirCompositeCell; };
+        auto const alignDown = [](float value) { return std::floor(value / kAirCompositeCell) * kAirCompositeCell; };
         grid.MinX = alignDown(minX);
         grid.MinY = alignDown(minY);
         grid.MinZ = alignDown(minZ);
         grid.SizeX = std::max(1, int32(std::ceil((maxX - grid.MinX) / kAirCompositeCell)));
         grid.SizeY = std::max(1, int32(std::ceil((maxY - grid.MinY) / kAirCompositeCell)));
         grid.SizeZ = std::max(1, int32(std::ceil((maxZ - grid.MinZ) / kAirCompositeCell)));
-        if (grid.SizeX > kMaxAirCellsPerAxis || grid.SizeY > kMaxAirCellsPerAxis ||
-            grid.SizeZ > kMaxAirCellsPerAxis)
+        if (grid.SizeX > kMaxAirCellsPerAxis || grid.SizeY > kMaxAirCellsPerAxis || grid.SizeZ > kMaxAirCellsPerAxis)
             return false;
     }
     else
     {
-        bool const detailGrid =
-            !openWater && (NeedsDetailGrid(map, phase, start) || NeedsDetailGrid(map, phase, goal));
+        bool const detailGrid = !openWater && (NeedsDetailGrid(map, phase, start) || NeedsDetailGrid(map, phase, goal));
         float const detailCellSize = std::clamp(sPlayerbotAIConfig.Nav3DCellSize, kMinCellSize, kMaxCellSize);
         float const cellSize = detailGrid ? detailCellSize : std::min(kMaxCellSize, detailCellSize * 2.0f);
         result.CellSize = cellSize;
@@ -1367,19 +1317,15 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
 
     auto const inside = [&grid](Position const& position)
     {
-        return position.GetPositionX() >= grid.MinX &&
-               position.GetPositionX() <= grid.MinX + grid.SizeX * grid.Cell &&
-               position.GetPositionY() >= grid.MinY &&
-               position.GetPositionY() <= grid.MinY + grid.SizeY * grid.Cell &&
-               position.GetPositionZ() >= grid.MinZ &&
-               position.GetPositionZ() <= grid.MinZ + grid.SizeZ * grid.Cell;
+        return position.GetPositionX() >= grid.MinX && position.GetPositionX() <= grid.MinX + grid.SizeX * grid.Cell &&
+               position.GetPositionY() >= grid.MinY && position.GetPositionY() <= grid.MinY + grid.SizeY * grid.Cell &&
+               position.GetPositionZ() >= grid.MinZ && position.GetPositionZ() <= grid.MinZ + grid.SizeZ * grid.Cell;
     };
     if (!inside(start) || !inside(goal))
         return false;
 
     uint32 maxNodes = std::max<uint32>(1, std::min<uint32>(kHardMaxNodes, sPlayerbotAIConfig.Nav3DMaxNodes));
-    uint32 maxTimeMs =
-        std::max<uint32>(1, std::min<uint32>(kHardMaxTimeMs, sPlayerbotAIConfig.Nav3DMaxSearchTimeMs));
+    uint32 maxTimeMs = std::max<uint32>(1, std::min<uint32>(kHardMaxTimeMs, sPlayerbotAIConfig.Nav3DMaxSearchTimeMs));
     if (airComposite)
     {
         // This search runs on the map thread. A long route must never freeze every bot while
@@ -1393,21 +1339,21 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
 
     GridNode startNode;
     GridNode goalNode;
-    if (!FindNearestNavigable(grid, start, startNode, states) ||
-        !FindNearestNavigable(grid, goal, goalNode, states))
+    if (!FindNearestNavigable(grid, start, startNode, states) || !FindNearestNavigable(grid, goal, goalNode, states))
     {
-        LOG_DEBUG("playerbots", "nav3d nearest navigable failed map {} tile={} start=({:.1f},{:.1f},{:.1f}) goal=({:.1f},{:.1f},{:.1f})",
-                  map->GetId(), tile ? 1 : 0, start.GetPositionX(), start.GetPositionY(), start.GetPositionZ(),
-                  goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ());
+        LOG_DEBUG(
+            "playerbots",
+            "nav3d nearest navigable failed map {} tile={} start=({:.1f},{:.1f},{:.1f}) goal=({:.1f},{:.1f},{:.1f})",
+            map->GetId(), tile ? 1 : 0, start.GetPositionX(), start.GetPositionY(), start.GetPositionZ(),
+            goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ());
         return false;
     }
 
     G3D::Vector3 const startPoint{start.GetPositionX(), start.GetPositionY(), start.GetPositionZ()};
     G3D::Vector3 const goalPoint{goal.GetPositionX(), goal.GetPositionY(), goal.GetPositionZ()};
-    bool const directClear = tile ? TileLineClearLive(tile, map, phase, startPoint, goalPoint)
-                                  : airComposite
-                                        ? AirLineClearLive(grid, startPoint, goalPoint)
-                                        : SegmentClear(map, phase, startPoint, goalPoint, 0.5f);
+    bool const directClear = tile           ? TileLineClearLive(tile, map, phase, startPoint, goalPoint)
+                             : airComposite ? AirLineClearLive(grid, startPoint, goalPoint)
+                                            : SegmentClear(map, phase, startPoint, goalPoint, 0.5f);
     if (directClear)
     {
         path.push_back(startPoint);
@@ -1437,10 +1383,9 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
     // A greedy 2x heuristic is fine for open water, but a cave route often goes away
     // from the goal before it can descend. Keep detail-air searches admissible so A*
     // backtracks out of dead-end pockets instead of burning the node budget there.
-    float const heuristicWeight =
-        (grid.Tile && grid.Tile->Header().Medium == Nav3D::MediumAirDetail) ? 1.0f
-        : (grid.Tile || grid.Air)                                             ? 2.0f
-                                                                              : 1.0f;
+    float const heuristicWeight = (grid.Tile && grid.Tile->Header().Medium == Nav3D::MediumAirDetail) ? 1.0f
+                                  : (grid.Tile || grid.Air)                                           ? 2.0f
+                                                                                                      : 1.0f;
 
     NodeState& startState = states[startNode];
     startState.G = 0.0f;
@@ -1514,8 +1459,7 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
         Position const currentCenter = grid.Center(current.Node);
         for (NeighborOffset const& offset : neighborOffsets)
         {
-            GridNode const neighbor{current.Node.X + offset.X, current.Node.Y + offset.Y,
-                                    current.Node.Z + offset.Z};
+            GridNode const neighbor{current.Node.X + offset.X, current.Node.Y + offset.Y, current.Node.Z + offset.Z};
             if (!grid.Contains(neighbor))
                 continue;
 
@@ -1572,8 +1516,8 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
 
     if (!found)
     {
-        LOG_DEBUG("playerbots", "nav3d search failed map {} tile={} air={} expanded={} best={:.1f}",
-                  map->GetId(), tile ? 1 : 0, airComposite ? 1 : 0, expanded, result.BestDistance);
+        LOG_DEBUG("playerbots", "nav3d search failed map {} tile={} air={} expanded={} best={:.1f}", map->GetId(),
+                  tile ? 1 : 0, airComposite ? 1 : 0, expanded, result.BestDistance);
         return false;
     }
 
@@ -1582,8 +1526,8 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
 
     if (!BuildPath(grid, states, startNode, goalNode, start, goal, result.Partial, path, result))
     {
-        LOG_DEBUG("playerbots", "nav3d buildpath failed map {} tile={} air={} points={}",
-                  map->GetId(), tile ? 1 : 0, airComposite ? 1 : 0, path.size());
+        LOG_DEBUG("playerbots", "nav3d buildpath failed map {} tile={} air={} points={}", map->GetId(), tile ? 1 : 0,
+                  airComposite ? 1 : 0, path.size());
         return false;
     }
 
@@ -1591,8 +1535,8 @@ bool Nav3DManager::FindPathDirected(Map* map, uint32 phase, Position const& star
     return true;
 }
 
-bool Nav3DManager::FindPathToSurface(Map* map, uint32 phase, Position const& start,
-                                     Movement::PointsArray& path, Nav3DResult& result)
+bool Nav3DManager::FindPathToSurface(Map* map, uint32 phase, Position const& start, Movement::PointsArray& path,
+                                     Nav3DResult& result)
 {
     result = {};
     path.clear();
@@ -1622,11 +1566,10 @@ bool Nav3DManager::FindPathToSurface(Map* map, uint32 phase, Position const& sta
     grid.SolidTile = ResolveSolidTile(map, start);
 
     float const startLevel = map->GetWaterLevel(start.GetPositionX(), start.GetPositionY());
-    bool const startInWater = map->IsUnderWater(phase, start.GetPositionX(), start.GetPositionY(),
-                                                start.GetPositionZ(), 1.0f) ||
-                              map->IsInWater(phase, start.GetPositionX(), start.GetPositionY(),
-                                             start.GetPositionZ(), 1.0f) ||
-                              (startLevel > INVALID_HEIGHT && start.GetPositionZ() <= startLevel + kSurfaceMargin);
+    bool const startInWater =
+        map->IsUnderWater(phase, start.GetPositionX(), start.GetPositionY(), start.GetPositionZ(), 1.0f) ||
+        map->IsInWater(phase, start.GetPositionX(), start.GetPositionY(), start.GetPositionZ(), 1.0f) ||
+        (startLevel > INVALID_HEIGHT && start.GetPositionZ() <= startLevel + kSurfaceMargin);
     grid.RestrictSky = startInWater;
 
     uint32 const maxNodes = std::max<uint32>(1, std::min<uint32>(kHardMaxNodes, sPlayerbotAIConfig.Nav3DMaxNodes));
@@ -1671,10 +1614,8 @@ bool Nav3DManager::FindPathToSurface(Map* map, uint32 phase, Position const& sta
         ++expanded;
 
         Position const currentCenter = grid.Center(current.Node);
-        LiquidData const liquid = map->GetLiquidData(phase, currentCenter.GetPositionX(),
-                                                     currentCenter.GetPositionY(),
-                                                     currentCenter.GetPositionZ() + 0.5f,
-                                                     kSurfaceCheckHeight, {});
+        LiquidData const liquid = map->GetLiquidData(phase, currentCenter.GetPositionX(), currentCenter.GetPositionY(),
+                                                     currentCenter.GetPositionZ() + 0.5f, kSurfaceCheckHeight, {});
         bool const atSurface =
             liquid.Level > INVALID_HEIGHT
                 ? currentCenter.GetPositionZ() >= liquid.Level - 1.0f
@@ -1692,8 +1633,7 @@ bool Nav3DManager::FindPathToSurface(Map* map, uint32 phase, Position const& sta
 
         for (NeighborOffset const& offset : neighborOffsets)
         {
-            GridNode const neighbor{current.Node.X + offset.X, current.Node.Y + offset.Y,
-                                    current.Node.Z + offset.Z};
+            GridNode const neighbor{current.Node.X + offset.X, current.Node.Y + offset.Y, current.Node.Z + offset.Z};
             if (!grid.Contains(neighbor))
                 continue;
 
@@ -1771,8 +1711,8 @@ std::shared_ptr<Nav3DTile> Nav3DManager::GetTile(uint32 mapId, uint16 tileX, uin
         mediumName = "water";
     else if (medium == Nav3D::MediumAirDetail)
         mediumName = "airdetail";
-    std::string const path = Acore::StringFormat("{}map{:04}/{:02}_{:02}_{}.n3t", dataPath, mapId,
-                                                 tileX, tileY, mediumName);
+    std::string const path =
+        Acore::StringFormat("{}map{:04}/{:02}_{:02}_{}.n3t", dataPath, mapId, tileX, tileY, mediumName);
 
     auto tile = std::make_shared<Nav3DTile>();
     if (!tile->Load(path))
@@ -1849,74 +1789,70 @@ void Nav3DManager::ClearTileCache()
 
 namespace
 {
-    bool IsLiveAirCell(Map* map, uint32 phase, float x, float y, float z)
+bool IsLiveAirCell(Map* map, uint32 phase, float x, float y, float z)
+{
+    PositionFullTerrainStatus status;
+    map->GetFullTerrainStatusForPosition(phase, x, y, z, 1.0f, status, {});
+    if (status.floorZ > INVALID_HEIGHT && status.floorZ > z + 0.5f)
+        return false;
+
+    // Below the outdoor terrain the only valid air is a WMO cave volume. A point
+    // in rock above a cave has the same WMO floor below it, but the shaft down to
+    // that floor hits the cave ceiling. Require both the WMO area and a clear
+    // vertical shaft; otherwise the live bake turns the mountain into air.
+    float const terrainZ = map->GetHeight(phase, x, y, z, false);
+    if (terrainZ > INVALID_HEIGHT && z < terrainZ - 1.0f)
     {
-        PositionFullTerrainStatus status;
-        map->GetFullTerrainStatusForPosition(phase, x, y, z, 1.0f, status, {});
-        if (status.floorZ > INVALID_HEIGHT && status.floorZ > z + 0.5f)
+        uint32 flags = 0;
+        int32 adtId = -1;
+        int32 rootId = -1;
+        int32 groupId = -1;
+        if (!map->GetAreaInfo(phase, x, y, z, flags, adtId, rootId, groupId))
             return false;
-
-        // Below the outdoor terrain the only valid air is a WMO cave volume. A point
-        // in rock above a cave has the same WMO floor below it, but the shaft down to
-        // that floor hits the cave ceiling. Require both the WMO area and a clear
-        // vertical shaft; otherwise the live bake turns the mountain into air.
-        float const terrainZ = map->GetHeight(phase, x, y, z, false);
-        if (terrainZ > INVALID_HEIGHT && z < terrainZ - 1.0f)
-        {
-            uint32 flags = 0;
-            int32 adtId = -1;
-            int32 rootId = -1;
-            int32 groupId = -1;
-            if (!map->GetAreaInfo(phase, x, y, z, flags, adtId, rootId, groupId))
-                return false;
-            if (status.floorZ <= INVALID_HEIGHT || status.floorZ >= z - 0.5f)
-                return false;
-            if (!map->isInLineOfSight(x, y, z, x, y, status.floorZ + 0.5f, phase,
-                                      LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
-                return false;
-        }
-
-        constexpr float bodyRadius = 0.45f;
-        constexpr float bodyDiagonal = 0.6364f;
-        constexpr float bodyHalfHeight = 0.8f;
-        struct Ray
-        {
-            float X;
-            float Y;
-            float Z;
-            float Distance;
-        };
-        static constexpr Ray rays[10] = {
-            {1.0f, 0.0f, 0.0f, bodyRadius},         {-1.0f, 0.0f, 0.0f, bodyRadius},
-            {0.0f, 1.0f, 0.0f, bodyRadius},         {0.0f, -1.0f, 0.0f, bodyRadius},
-            {0.7071f, 0.7071f, 0.0f, bodyDiagonal}, {-0.7071f, 0.7071f, 0.0f, bodyDiagonal},
-            {0.7071f, -0.7071f, 0.0f, bodyDiagonal}, {-0.7071f, -0.7071f, 0.0f, bodyDiagonal},
-            {0.0f, 0.0f, 1.0f, bodyHalfHeight},     {0.0f, 0.0f, -1.0f, bodyHalfHeight}};
-
-        for (Ray const& ray : rays)
-        {
-            if (!map->isInLineOfSight(x, y, z, x + ray.X * ray.Distance, y + ray.Y * ray.Distance,
-                                      z + ray.Z * ray.Distance, phase, LINEOFSIGHT_ALL_CHECKS,
-                                      VMAP::ModelIgnoreFlags::Nothing))
-                return false;
-        }
-        return true;
+        if (status.floorZ <= INVALID_HEIGHT || status.floorZ >= z - 0.5f)
+            return false;
+        if (!map->isInLineOfSight(x, y, z, x, y, status.floorZ + 0.5f, phase, LINEOFSIGHT_ALL_CHECKS,
+                                  VMAP::ModelIgnoreFlags::Nothing))
+            return false;
     }
-}
 
-bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize,
-                               float minZ, float maxZ, float boundsMinX, float boundsMaxX,
-                               float boundsMinY, float boundsMaxY, std::string const& sourcePath,
-                               std::string const& outputPath, std::vector<Position> const& seeds,
-                               float corridorRadius, std::string& error)
+    constexpr float bodyRadius = 0.45f;
+    constexpr float bodyDiagonal = 0.6364f;
+    constexpr float bodyHalfHeight = 0.8f;
+    struct Ray
+    {
+        float X;
+        float Y;
+        float Z;
+        float Distance;
+    };
+    static constexpr Ray rays[10] = {{1.0f, 0.0f, 0.0f, bodyRadius},          {-1.0f, 0.0f, 0.0f, bodyRadius},
+                                     {0.0f, 1.0f, 0.0f, bodyRadius},          {0.0f, -1.0f, 0.0f, bodyRadius},
+                                     {0.7071f, 0.7071f, 0.0f, bodyDiagonal},  {-0.7071f, 0.7071f, 0.0f, bodyDiagonal},
+                                     {0.7071f, -0.7071f, 0.0f, bodyDiagonal}, {-0.7071f, -0.7071f, 0.0f, bodyDiagonal},
+                                     {0.0f, 0.0f, 1.0f, bodyHalfHeight},      {0.0f, 0.0f, -1.0f, bodyHalfHeight}};
+
+    for (Ray const& ray : rays)
+    {
+        if (!map->isInLineOfSight(x, y, z, x + ray.X * ray.Distance, y + ray.Y * ray.Distance, z + ray.Z * ray.Distance,
+                                  phase, LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize, float minZ,
+                               float maxZ, float boundsMinX, float boundsMaxX, float boundsMinY, float boundsMaxY,
+                               std::string const& sourcePath, std::string const& outputPath,
+                               std::vector<Position> const& seeds, float corridorRadius, std::string& error)
 {
     if (!map)
     {
         error = "no map";
         return false;
     }
-    if (cellSize < 0.5f || cellSize > 4.0f || minZ >= maxZ || boundsMinX >= boundsMaxX ||
-        boundsMinY >= boundsMaxY)
+    if (cellSize < 0.5f || cellSize > 4.0f || minZ >= maxZ || boundsMinX >= boundsMaxX || boundsMinY >= boundsMaxY)
     {
         error = "invalid bake bounds";
         return false;
@@ -1935,8 +1871,7 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
     }
 
     Nav3DTileHeader& header = tile.Header();
-    if ((header.Medium != Nav3D::MediumAir && header.Medium != Nav3D::MediumAirDetail) ||
-        header.CellSize != cellSize)
+    if ((header.Medium != Nav3D::MediumAir && header.Medium != Nav3D::MediumAirDetail) || header.CellSize != cellSize)
     {
         error = "source tile is not a matching air tile";
         return false;
@@ -1972,13 +1907,10 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
     }
 
     auto const boxIndex = [boxX, boxY](int32 x, int32 y, int32 z) -> size_t
-    {
-        return (size_t(z) * size_t(boxY) + size_t(y)) * size_t(boxX) + size_t(x);
-    };
+    { return (size_t(z) * size_t(boxY) + size_t(y)) * size_t(boxX) + size_t(x); };
     auto const center = [&](int32 x, int32 y, int32 z) -> G3D::Vector3
     {
-        return G3D::Vector3(originX + (float(x) + 0.5f) * cellSize,
-                            originY + (float(y) + 0.5f) * cellSize,
+        return G3D::Vector3(originX + (float(x) + 0.5f) * cellSize, originY + (float(y) + 0.5f) * cellSize,
                             originZ + (float(z) + 0.5f) * cellSize);
     };
 
@@ -2021,8 +1953,7 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
                         best = std::min(best, dx * dx + dy * dy);
                     }
                 }
-                corridor[size_t(y - y0) * size_t(boxX) + size_t(x - x0)] =
-                    best <= radiusSq ? 1 : 0;
+                corridor[size_t(y - y0) * size_t(boxX) + size_t(x - x0)] = best <= radiusSq ? 1 : 0;
             }
         }
     }
@@ -2047,12 +1978,9 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
     size_t liveColumns = 0;
     for (Position const& seed : seeds)
     {
-        int32 const sx = std::clamp(int32(std::floor((seed.GetPositionX() - originX) / cellSize)), x0,
-                                    x1 - 1);
-        int32 const sy = std::clamp(int32(std::floor((seed.GetPositionY() - originY) / cellSize)), y0,
-                                    y1 - 1);
-        int32 const sz = std::clamp(int32(std::floor((seed.GetPositionZ() - originZ) / cellSize)), z0,
-                                    z1 - 1);
+        int32 const sx = std::clamp(int32(std::floor((seed.GetPositionX() - originX) / cellSize)), x0, x1 - 1);
+        int32 const sy = std::clamp(int32(std::floor((seed.GetPositionY() - originY) / cellSize)), y0, y1 - 1);
+        int32 const sz = std::clamp(int32(std::floor((seed.GetPositionZ() - originZ) / cellSize)), z0, z1 - 1);
         bool found = false;
         for (int32 radius = 0; radius <= 2 && !found; ++radius)
         {
@@ -2090,8 +2018,7 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
     // Flood-fill only through cells with a clear face edge. Rock that happens to
     // have no collision surface is not connected to the tunnel/cave seed and is
     // therefore removed when the box is replaced.
-    static constexpr int32 neighbors[6][3] = {
-        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    static constexpr int32 neighbors[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     while (!queue.empty())
     {
         GridNode const current = queue.front();
@@ -2108,8 +2035,8 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
             if (visited[index] || !isAir(x, y, z))
                 continue;
             G3D::Vector3 const to = center(x, y, z);
-            if (!map->isInLineOfSight(from.x, from.y, from.z, to.x, to.y, to.z, phase,
-                                      LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags::Nothing))
+            if (!map->isInLineOfSight(from.x, from.y, from.z, to.x, to.y, to.z, phase, LINEOFSIGHT_ALL_CHECKS,
+                                      VMAP::ModelIgnoreFlags::Nothing))
                 continue;
             visited[index] = 1;
             ++liveCells;
@@ -2219,19 +2146,17 @@ bool Nav3DManager::BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tile
     LOG_INFO("playerbots",
              "nav3dairbake map {} tile {}:{} seeds={} corridor={:.1f} box x{}..{} y{}..{} z{}..{} "
              "liveColumns={} liveCells={}",
-             map->GetId(), tileX, tileY, seeds.size(), corridorRadius, x0, x1, y0, y1, z0, z1,
-             liveColumns, liveCells);
+             map->GetId(), tileX, tileY, seeds.size(), corridorRadius, x0, x1, y0, y1, z0, z1, liveColumns, liveCells);
     return true;
 }
 
-bool Nav3DManager::BakeAirDetailTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize,
-                                     float minZ, float maxZ, float boundsMinX, float boundsMaxX,
-                                     float boundsMinY, float boundsMaxY, float corridorRadius,
-                                     std::vector<Position> const& seeds, std::string const& outputPath,
-                                     std::string& error)
+bool Nav3DManager::BakeAirDetailTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize, float minZ,
+                                     float maxZ, float boundsMinX, float boundsMaxX, float boundsMinY, float boundsMaxY,
+                                     float corridorRadius, std::vector<Position> const& seeds,
+                                     std::string const& outputPath, std::string& error)
 {
-    if (!map || cellSize <= 0.0f || cellSize > 2.0f || minZ >= maxZ ||
-        boundsMinX >= boundsMaxX || boundsMinY >= boundsMaxY || seeds.empty())
+    if (!map || cellSize <= 0.0f || cellSize > 2.0f || minZ >= maxZ || boundsMinX >= boundsMaxX ||
+        boundsMinY >= boundsMaxY || seeds.empty())
     {
         error = "invalid detail bake request";
         return false;
@@ -2240,12 +2165,9 @@ bool Nav3DManager::BakeAirDetailTile(Map* map, uint32 phase, uint16 tileX, uint1
     float const originX = std::floor(boundsMinX / cellSize) * cellSize;
     float const originY = std::floor(boundsMinY / cellSize) * cellSize;
     float const originZ = std::floor(minZ / cellSize) * cellSize;
-    uint32 const sizeX = std::max<uint32>(
-        1, uint32(std::ceil((boundsMaxX - originX) / cellSize)));
-    uint32 const sizeY = std::max<uint32>(
-        1, uint32(std::ceil((boundsMaxY - originY) / cellSize)));
-    uint32 const sizeZ = std::max<uint32>(
-        1, uint32(std::ceil((maxZ - originZ) / cellSize)));
+    uint32 const sizeX = std::max<uint32>(1, uint32(std::ceil((boundsMaxX - originX) / cellSize)));
+    uint32 const sizeY = std::max<uint32>(1, uint32(std::ceil((boundsMaxY - originY) / cellSize)));
+    uint32 const sizeZ = std::max<uint32>(1, uint32(std::ceil((maxZ - originZ) / cellSize)));
     uint64 const cellCount = uint64(sizeX) * uint64(sizeY) * uint64(sizeZ);
     if (sizeZ > 32767 || cellCount > 64ull * 1024ull * 1024ull)
     {
@@ -2283,17 +2205,15 @@ bool Nav3DManager::BakeAirDetailTile(Map* map, uint32 phase, uint16 tileX, uint1
         return false;
     }
 
-    bool const baked = BakeAirTile(map, phase, tileX, tileY, cellSize, minZ, maxZ, boundsMinX,
-                                   boundsMaxX, boundsMinY, boundsMaxY, templatePath, outputPath,
-                                   seeds, corridorRadius, error);
+    bool const baked = BakeAirTile(map, phase, tileX, tileY, cellSize, minZ, maxZ, boundsMinX, boundsMaxX, boundsMinY,
+                                   boundsMaxY, templatePath, outputPath, seeds, corridorRadius, error);
     std::filesystem::remove(templatePath, ec);
     return baked;
 }
 
-bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize,
-                                 float waterLevel, float minZ, float boundsMinX, float boundsMaxX,
-                                 float boundsMinY, float boundsMaxY, std::string const& outputPath,
-                                 std::string& error)
+bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize, float waterLevel,
+                                 float minZ, float boundsMinX, float boundsMaxX, float boundsMinY, float boundsMaxY,
+                                 std::string const& outputPath, std::string& error)
 {
     if (!map)
     {
@@ -2332,16 +2252,12 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
         float const clampMaxX = std::clamp(boundsMaxX, clampMinX + cellSize, tileMaxX);
         float const clampMinY = std::clamp(boundsMinY, tileOriginY, tileMaxY - cellSize);
         float const clampMaxY = std::clamp(boundsMaxY, clampMinY + cellSize, tileMaxY);
-        originX = tileOriginX +
-                  std::floor((clampMinX - tileOriginX) / cellSize) * cellSize;
-        originY = tileOriginY +
-                  std::floor((clampMinY - tileOriginY) / cellSize) * cellSize;
+        originX = tileOriginX + std::floor((clampMinX - tileOriginX) / cellSize) * cellSize;
+        originY = tileOriginY + std::floor((clampMinY - tileOriginY) / cellSize) * cellSize;
         uint32 const fullSizeX = sizeX;
         uint32 const fullSizeY = sizeY;
-        sizeX = std::clamp<uint32>(uint32(std::ceil((clampMaxX - originX) / cellSize)), 1,
-                                   fullSizeX);
-        sizeY = std::clamp<uint32>(uint32(std::ceil((clampMaxY - originY) / cellSize)), 1,
-                                   fullSizeY);
+        sizeX = std::clamp<uint32>(uint32(std::ceil((clampMaxX - originX) / cellSize)), 1, fullSizeX);
+        sizeY = std::clamp<uint32>(uint32(std::ceil((clampMaxY - originY) / cellSize)), 1, fullSizeY);
     }
 
     uint64 const cellCount64 = uint64(sizeX) * uint64(sizeY) * uint64(sizeZ);
@@ -2353,15 +2269,13 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
     size_t const cellCount = size_t(cellCount64);
 
     auto const cellIndex = [sizeX, sizeY](uint32 x, uint32 y, uint32 z) -> size_t
-    {
-        return (size_t(z) * size_t(sizeY) + size_t(y)) * size_t(sizeX) + size_t(x);
-    };
+    { return (size_t(z) * size_t(sizeY) + size_t(y)) * size_t(sizeX) + size_t(x); };
 
     std::vector<uint8> water(cellCount, 0);
     size_t waterColumns = 0;
     size_t waterCells = 0;
-    LOG_INFO("playerbots", "nav3dbake map {} tile {}:{} cell {:.2f} grid {}x{}x{}", mapId, tileX, tileY,
-             cellSize, sizeX, sizeY, sizeZ);
+    LOG_INFO("playerbots", "nav3dbake map {} tile {}:{} cell {:.2f} grid {}x{}x{}", mapId, tileX, tileY, cellSize,
+             sizeX, sizeY, sizeZ);
 
     for (uint32 y = 0; y < sizeY; ++y)
     {
@@ -2390,8 +2304,8 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
                 if (zc < 0 || uint32(zc) >= sizeZ)
                     break;
 
-                bool const wet = map->IsUnderWater(phase, worldX, worldY, z, 1.0f) ||
-                                 map->IsInWater(phase, worldX, worldY, z, 1.0f);
+                bool const wet =
+                    map->IsUnderWater(phase, worldX, worldY, z, 1.0f) || map->IsInWater(phase, worldX, worldY, z, 1.0f);
                 if (wet)
                 {
                     size_t const index = cellIndex(uint32(x), uint32(y), uint32(zc));
@@ -2432,11 +2346,11 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
             float Distance;
         };
         static constexpr BoxRay rays[10] = {
-            {1.0f, 0.0f, 0.0f, bodyRadius},       {-1.0f, 0.0f, 0.0f, bodyRadius},
-            {0.0f, 1.0f, 0.0f, bodyRadius},       {0.0f, -1.0f, 0.0f, bodyRadius},
-            {0.7071f, 0.7071f, 0.0f, bodyDiagonal}, {-0.7071f, 0.7071f, 0.0f, bodyDiagonal},
+            {1.0f, 0.0f, 0.0f, bodyRadius},          {-1.0f, 0.0f, 0.0f, bodyRadius},
+            {0.0f, 1.0f, 0.0f, bodyRadius},          {0.0f, -1.0f, 0.0f, bodyRadius},
+            {0.7071f, 0.7071f, 0.0f, bodyDiagonal},  {-0.7071f, 0.7071f, 0.0f, bodyDiagonal},
             {0.7071f, -0.7071f, 0.0f, bodyDiagonal}, {-0.7071f, -0.7071f, 0.0f, bodyDiagonal},
-            {0.0f, 0.0f, 1.0f, bodyHalfHeight},   {0.0f, 0.0f, -1.0f, bodyHalfHeight}};
+            {0.0f, 0.0f, 1.0f, bodyHalfHeight},      {0.0f, 0.0f, -1.0f, bodyHalfHeight}};
 
         size_t blockedCells = 0;
         for (uint32 z = 0; z < sizeZ; ++z)
@@ -2456,9 +2370,8 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
                     bool blocked = false;
                     for (BoxRay const& ray : rays)
                     {
-                        if (!map->isInLineOfSight(wx, wy, wz, wx + ray.X * ray.Distance,
-                                                  wy + ray.Y * ray.Distance, wz + ray.Z * ray.Distance,
-                                                  phase, LINEOFSIGHT_ALL_CHECKS,
+                        if (!map->isInLineOfSight(wx, wy, wz, wx + ray.X * ray.Distance, wy + ray.Y * ray.Distance,
+                                                  wz + ray.Z * ray.Distance, phase, LINEOFSIGHT_ALL_CHECKS,
                                                   VMAP::ModelIgnoreFlags::Nothing))
                         {
                             blocked = true;
@@ -2587,8 +2500,8 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
                 // at chest height and narrow above/below). Split intervals instead of storing
                 // the minimum over the whole column; a single minimum would let the seabed or
                 // water surface close an otherwise usable window.
-                uint32 const rawClearance = std::min<uint32>(
-                    16, uint32(float(distance[index]) * cellSize / Nav3D::ClearanceUnit));
+                uint32 const rawClearance =
+                    std::min<uint32>(16, uint32(float(distance[index]) * cellSize / Nav3D::ClearanceUnit));
                 uint8 const clearance = uint8((rawClearance / 2) * 2);  // 0.5-yd buckets
                 if (start < 0)
                 {
@@ -2612,8 +2525,7 @@ bool Nav3DManager::BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 ti
         return false;
     }
 
-    LOG_INFO("playerbots",
-             "nav3dbake map {} tile {}:{} wrote {} ({} water columns, {} cells, {} intervals)", mapId,
+    LOG_INFO("playerbots", "nav3dbake map {} tile {}:{} wrote {} ({} water columns, {} cells, {} intervals)", mapId,
              tileX, tileY, outputPath, waterColumns, waterCells, tile.Intervals().size());
     return true;
 }

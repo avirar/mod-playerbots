@@ -7,15 +7,15 @@
 #ifndef PLAYERBOTS_NAV3DMANAGER_H
 #define PLAYERBOTS_NAV3DMANAGER_H
 
-#include "Define.h"
-#include "MoveSplineInitArgs.h"
-#include "Nav3DTile.h"
-#include "Position.h"
-
 #include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+
+#include "Define.h"
+#include "MoveSplineInitArgs.h"
+#include "Nav3DTile.h"
+#include "Position.h"
 
 class Map;
 class Player;
@@ -54,12 +54,12 @@ class Nav3DManager
 public:
     static Nav3DManager& Instance();
 
-    bool FindPath(Map* map, uint32 phase, Position const& start, Position const& goal,
-                  Movement::PointsArray& path, Nav3DResult& result);
+    bool FindPath(Map* map, uint32 phase, Position const& start, Position const& goal, Movement::PointsArray& path,
+                  Nav3DResult& result);
     bool FindPathToSurface(Map* map, uint32 phase, Position const& start, Movement::PointsArray& path,
                            Nav3DResult& result);
-    bool FindPathAir(Map* map, uint32 phase, Position const& start, Position const& goal,
-                     Movement::PointsArray& path, Nav3DResult& result);
+    bool FindPathAir(Map* map, uint32 phase, Position const& start, Position const& goal, Movement::PointsArray& path,
+                     Nav3DResult& result);
     static bool CanUseFlight(Player const* bot);
     static bool CanUseFlightAt(Player const* bot, Position const& position);
     bool IsPathClear(Map* map, uint32 phase, Movement::PointsArray const& path, float radius = 0.5f) const;
@@ -72,38 +72,32 @@ public:
 
     // Live-Map bake for WMO/dynamic interiors that the static VMAP extractor does not
     // reproduce. Writes a single water tile; intended for a one-time GM command.
-    bool BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize,
-                       float waterLevel, float minZ, float boundsMinX, float boundsMaxX,
-                       float boundsMinY, float boundsMaxY, std::string const& outputPath,
-                       std::string& error);
+    bool BakeWaterTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize, float waterLevel, float minZ,
+                       float boundsMinX, float boundsMaxX, float boundsMinY, float boundsMaxY,
+                       std::string const& outputPath, std::string& error);
 
     // Live air bake for WMO/cave volumes that the offline VMAP extractor does not include.
     // Loads the existing air tile, probes a local box through the server's collision mesh,
     // merges the air spans, and writes a new tile.
-    bool BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize,
-                     float minZ, float maxZ, float boundsMinX, float boundsMaxX,
-                     float boundsMinY, float boundsMaxY, std::string const& sourcePath,
-                     std::string const& outputPath, std::vector<Position> const& seeds,
+    bool BakeAirTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize, float minZ, float maxZ,
+                     float boundsMinX, float boundsMaxX, float boundsMinY, float boundsMaxY,
+                     std::string const& sourcePath, std::string const& outputPath, std::vector<Position> const& seeds,
                      float corridorRadius, std::string& error);
-    bool BakeAirDetailTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize,
-                           float minZ, float maxZ, float boundsMinX, float boundsMaxX,
-                           float boundsMinY, float boundsMaxY, float corridorRadius,
-                           std::vector<Position> const& seeds, std::string const& outputPath,
-                           std::string& error);
+    bool BakeAirDetailTile(Map* map, uint32 phase, uint16 tileX, uint16 tileY, float cellSize, float minZ, float maxZ,
+                           float boundsMinX, float boundsMaxX, float boundsMinY, float boundsMaxY, float corridorRadius,
+                           std::vector<Position> const& seeds, std::string const& outputPath, std::string& error);
 
 private:
     Nav3DManager() = default;
 
     bool FindPathDirected(Map* map, uint32 phase, Position const& start, Position const& goal,
-                          Movement::PointsArray& path, Nav3DResult& result,
-                          Nav3DTile const* tile = nullptr, bool airComposite = false,
-                          float overrideCellSize = 0.0f,
+                          Movement::PointsArray& path, Nav3DResult& result, Nav3DTile const* tile = nullptr,
+                          bool airComposite = false, float overrideCellSize = 0.0f,
                           Nav3DSearchBounds const* bounds = nullptr);
-    bool RefineDetailPath(Map* map, uint32 phase, Nav3DTile const* tile,
-                          Movement::PointsArray const& coarse, Movement::PointsArray& path,
-                          Nav3DResult& result);
-    bool FindPathTile(Map* map, uint32 phase, Position const& start, Position const& goal,
-                      Movement::PointsArray& path, Nav3DResult& result);
+    bool RefineDetailPath(Map* map, uint32 phase, Nav3DTile const* tile, Movement::PointsArray const& coarse,
+                          Movement::PointsArray& path, Nav3DResult& result);
+    bool FindPathTile(Map* map, uint32 phase, Position const& start, Position const& goal, Movement::PointsArray& path,
+                      Nav3DResult& result);
     struct TileCacheEntry
     {
         uint64 Key = 0;
