@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS `playerbots_travelnode_link3d` (
 `extra_cost` float NOT NULL DEFAULT 0,
 `calculated` tinyint(1) NOT NULL DEFAULT 0,
 PRIMARY KEY (`node_id`,`to_node_id`,`type`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8 ROW_FORMAT=FIXED COMMENT='PlayerbotAI Travel Node 3D link';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COMMENT='PlayerbotAI Travel Node 3D link';
 
 CREATE TABLE IF NOT EXISTS `playerbots_travelnode_path3d` (
 `node_id` mediumint(8) NOT NULL,
@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS `playerbots_travelnode_path3d` (
 `y` float NOT NULL,
 `z` float NOT NULL,
 PRIMARY KEY (`node_id`,`to_node_id`,`type`,`nr`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8 ROW_FORMAT=FIXED COMMENT='PlayerbotAI Travel Node 3D path';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COMMENT='PlayerbotAI Travel Node 3D path';
 
 CREATE TABLE IF NOT EXISTS `playerbots_travelnode_bake` (
 `id` tinyint(3) unsigned NOT NULL,
@@ -33,4 +33,4 @@ CREATE TABLE IF NOT EXISTS `playerbots_travelnode_bake` (
 `baker_version` varchar(32) NOT NULL DEFAULT '',
 `generated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
 PRIMARY KEY (`id`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8 COMMENT='PlayerbotAI Travel Node 3D bake metadata';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8 COMMENT='PlayerbotAI Travel Node 3D bake metadata';
