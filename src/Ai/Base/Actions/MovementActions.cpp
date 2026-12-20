@@ -3768,8 +3768,12 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     if (path.empty())
         return false;
 
-    // 9. Trim the waypoints behind the bot.
-    if (!bot->GetTransport())
+    bool const airPath = std::any_of(path.GetPathRef().begin(), path.GetPathRef().end(),
+                                     [](PathNodePoint const& p) { return p.type == PathNodeType::NODE_AIR; });
+
+    // 9. Trim leading waypoints behind the bot. Air routes use absolute 3D
+    // waypoints; ground trimming would drop them as "unwalkable".
+    if (!bot->GetTransport() && !airPath)
         path.makeShortCut(botPos, sPlayerbotAIConfig.ReactDistance, bot);
     if (path.empty())
     {
@@ -3881,8 +3885,11 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     }
 
     // A short move ignores enemies on the path, as a combat chase does.
-    bool const localMove = totalDistance <= sPlayerbotAIConfig.ReactDistance;
-    path.ClipPath(botAI, bot, ignoreEnemyTargets || localMove);
+    if (!airPath)
+    {
+        bool const localMove = totalDistance <= sPlayerbotAIConfig.ReactDistance;
+        path.ClipPath(botAI, bot, ignoreEnemyTargets || localMove);
+    }
 
     // If the destination is not underwater, move the underwater waypoints to the water
     // surface. Thus the bot swims on the surface and does not dive.
@@ -3906,7 +3913,7 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
     }
 
     bool const dispatched =
-        DispatchMovement(path, endPos, "walk", priority, lessDelay, react);
+        DispatchMovement(path, endPos, airPath ? "air" : "walk", priority, lessDelay, react, airPath);
 
     if (dispatched && !idle)
         ClearIdleState();
@@ -3917,8 +3924,12 @@ bool MovementAction::MoveTo2(WorldPosition endPos,
 // Gives the resolved path to the motion master: a spline for a multi-point path, and
 // MovePoint for a single point. A bot with low activity moves by teleport.
 bool MovementAction::DispatchMovement(TravelPath path, [[maybe_unused]] WorldPosition dest, char const* label,
-                                      MovementPriority priority, [[maybe_unused]] bool lessDelay, bool react)
+                                      MovementPriority priority, [[maybe_unused]] bool lessDelay, bool react,
+                                      bool fly)
 {
+    if (fly && (!bot || !bot->IsFlying()))
+        return false;
+
     // Build the PointsArray from the TravelPath.
     std::vector<WorldPosition> const& pts = path.getPointPath();
     Movement::PointsArray points;
@@ -3987,16 +3998,20 @@ bool MovementAction::DispatchMovement(TravelPath path, [[maybe_unused]] WorldPos
 
     // AC ForcedMovement has no FLIGHT value. The speed and the flight flags below control flight.
     ForcedMovement moveMode = FORCED_MOVEMENT_RUN;
-    if (Player* master = botAI->GetMaster())
+    if (!fly)
     {
-        if (bot->IsFriendlyTo(master) && master->IsWalking() &&
-            bot->GetExactDist2d(master) < 5.0f)
+        // Match master's walk pace when they're walking and within 5y.
+        if (Player* master = botAI->GetMaster())
         {
-            moveMode = FORCED_MOVEMENT_WALK;
+            if (bot->IsFriendlyTo(master) && master->IsWalking() &&
+                bot->GetExactDist2d(master) < 5.0f)
+            {
+                moveMode = FORCED_MOVEMENT_WALK;
+            }
         }
     }
 
-    bool const generatePath = !bot->IsFlying() && !bot->isSwimming() &&
+    bool const generatePath = !fly && !bot->IsFlying() && !bot->isSwimming() &&
                               !bot->IsInWater() && !bot->IsUnderWater();
 
     bot->ClearEmoteState();
