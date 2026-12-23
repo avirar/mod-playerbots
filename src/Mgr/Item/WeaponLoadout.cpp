@@ -162,6 +162,23 @@ float WeaponLoadout::ScoreEquippedLoadout()
                         offHand ? offHand->GetEntry() : 0, offHand ? offHand->GetItemRandomPropertyId() : 0);
 }
 
+float WeaponLoadout::BestBagHandScore(uint8 slot, Item* excludedItem)
+{
+    if (slot == EQUIPMENT_SLOT_MAINHAND)
+    {
+        WeaponLoadoutChoice const best = FindBestOneHandInBags(excludedItem);
+        return best.valid ? best.score : 0.0f;
+    }
+
+    if (slot == EQUIPMENT_SLOT_OFFHAND)
+    {
+        WeaponLoadoutChoice const best = FindBestOffHandInBags(excludedItem);
+        return best.valid ? best.score : 0.0f;
+    }
+
+    return 0.0f;
+}
+
 WeaponLoadoutChoice WeaponLoadout::FindBestOffHandInBags(Item* excludedItem)
 {
     WeaponLoadoutChoice best;

@@ -43,6 +43,7 @@ public:
     float ScoreLoadout(uint32 mainHandItemId, int32 mainHandRandomProperty, uint32 offHandItemId,
                        int32 offHandRandomProperty);
     float ScoreEquippedLoadout();
+    float BestBagHandScore(uint8 slot, Item* excludedItem = nullptr);
 
     [[nodiscard]] WeaponLoadoutChoice EvaluateHandItem(uint32 itemId, int32 randomPropertyId,
                                                        Item* excludedItem = nullptr);

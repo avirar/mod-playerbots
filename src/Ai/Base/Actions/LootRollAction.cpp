@@ -151,6 +151,7 @@ RollVote LootRollAction::CalculateRollVote(ItemTemplate const* proto, ItemUsage 
             needVote = NEED;
             break;
         case ITEM_USAGE_SKILL:
+        case ITEM_USAGE_FUTURE:
         case ITEM_USAGE_USE:
         case ITEM_USAGE_AH:
         case ITEM_USAGE_VENDOR:

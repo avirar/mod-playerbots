@@ -21,6 +21,13 @@
 
 #include <unordered_set>
 
+namespace
+{
+// A lone one-hand or off-hand item is worth keeping while waiting for its pair
+// only if it is a meaningful share of the equipped two-hander it would replace.
+constexpr float FUTURE_HAND_SCORE_RATIO = 0.5f;
+}
+
 static bool IsRoguePoison(ItemTemplate const* proto);
 
 ItemUsage ItemUsageValue::Calculate()
@@ -494,7 +501,38 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
     WeaponLoadout loadout(bot, calculator);
     WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, randomPropertyId, candidateItem);
     if (!choice.valid)
+    {
+        Item* mainHandItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+        ItemTemplate const* mainHandProto = mainHandItem ? mainHandItem->GetTemplate() : nullptr;
+        bool const twoHanderEquipped = mainHandProto && WeaponLoadout::IsTwoHander(mainHandProto) &&
+                                       !bot->CanTitanGrip();
+        if (!WeaponLoadout::IsTwoHander(proto) && twoHanderEquipped && choice.currentScore > 0.0f)
+        {
+            float bestPartialScore = 0.0f;
+            uint8 bestPartialSlot = NULL_SLOT;
+            auto considerPartialSlot = [&](uint8 slot)
+            {
+                float const score = loadout.Score(proto, randomPropertyId, slot);
+                if (score > bestPartialScore)
+                {
+                    bestPartialScore = score;
+                    bestPartialSlot = slot;
+                }
+            };
+
+            if (loadout.CanUseInMainHand(proto))
+                considerPartialSlot(EQUIPMENT_SLOT_MAINHAND);
+            if (loadout.CanUseInOffHand(proto))
+                considerPartialSlot(EQUIPMENT_SLOT_OFFHAND);
+
+            if (bestPartialSlot != NULL_SLOT &&
+                bestPartialScore > choice.currentScore * FUTURE_HAND_SCORE_RATIO &&
+                bestPartialScore > loadout.BestBagHandScore(bestPartialSlot, candidateItem))
+                return ITEM_USAGE_FUTURE;
+        }
+
         return ITEM_USAGE_NONE;
+    }
 
     float const itemScore = choice.score;
     float const oldScore = choice.currentScore;

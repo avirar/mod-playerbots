@@ -181,6 +181,12 @@ void SellAction::Sell(Item* item, bool force)
     uint32 itemId = item->GetEntry();
     ItemTemplate const* proto = item->GetTemplate();
 
+    std::string itemUsageParam = std::to_string(itemId);
+    if (item->GetItemRandomPropertyId() != 0)
+        itemUsageParam += "," + std::to_string(item->GetItemRandomPropertyId());
+    if (context->GetValue<ItemUsage>("item usage", itemUsageParam)->Get() == ITEM_USAGE_FUTURE)
+        return;
+
     uint32 keepRequirement = force ? 0 : GetQuestItemRequirement(itemId);
 
     if (!force && (proto->Class == ITEM_CLASS_TRADE_GOODS || proto->Class == ITEM_CLASS_MISC ||
