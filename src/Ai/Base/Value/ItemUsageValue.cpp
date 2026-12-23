@@ -503,11 +503,10 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
     WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, randomPropertyId, candidateItem);
     Item* mainHandItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
     ItemTemplate const* mainHandProto = mainHandItem ? mainHandItem->GetTemplate() : nullptr;
-    bool const twoHanderEquipped = mainHandProto && WeaponLoadout::IsTwoHander(mainHandProto) &&
-                                   !loadout.CanPairTwoHanderWithOffHand(mainHandProto);
+    bool const mainHandBlocksOffHand = mainHandProto && !loadout.MainHandAllowsOffHand(mainHandProto);
     auto const shouldKeepFutureHand = [&]() -> bool
     {
-        if (WeaponLoadout::IsTwoHander(proto) || !twoHanderEquipped || choice.currentScore <= 0.0f)
+        if (WeaponLoadout::IsTwoHander(proto) || !mainHandBlocksOffHand || choice.currentScore <= 0.0f)
             return false;
 
         if (loadout.CanUseInMainHand(proto) && loadout.MainHandAllowsOffHand(proto))

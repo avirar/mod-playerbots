@@ -97,8 +97,7 @@ bool BuyAction::Execute(Event event)
 
             Item* currentMainHand = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
             ItemTemplate const* currentMainProto = currentMainHand ? currentMainHand->GetTemplate() : nullptr;
-            if (currentMainProto && WeaponLoadout::IsTwoHander(currentMainProto) &&
-                !loadout.CanPairTwoHanderWithOffHand(currentMainProto))
+            if (currentMainProto && !loadout.MainHandAllowsOffHand(currentMainProto))
             {
                 struct VendorHandOffer
                 {
