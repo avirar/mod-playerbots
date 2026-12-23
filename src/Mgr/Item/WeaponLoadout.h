@@ -10,6 +10,9 @@
 #include "Player.h"
 #include "StatsWeightCalculator.h"
 
+#include <map>
+#include <tuple>
+
 struct ItemTemplate;
 class Item;
 
@@ -36,6 +39,7 @@ public:
     [[nodiscard]] static bool IsTwoHander(ItemTemplate const* proto);
     [[nodiscard]] bool CanUseInMainHand(ItemTemplate const* proto) const;
     [[nodiscard]] bool CanUseInOffHand(ItemTemplate const* proto) const;
+    [[nodiscard]] bool CanPairTwoHanderWithOffHand(ItemTemplate const* proto) const;
 
     float Score(uint32 itemId, int32 randomPropertyId, int32 slot);
     float Score(ItemTemplate const* proto, int32 randomPropertyId, int32 slot);
@@ -43,6 +47,7 @@ public:
     float ScoreLoadout(uint32 mainHandItemId, int32 mainHandRandomProperty, uint32 offHandItemId,
                        int32 offHandRandomProperty);
     float ScoreEquippedLoadout();
+    float BestPartialHandScore(ItemTemplate const* proto, int32 randomPropertyId, uint8* bestSlot = nullptr);
     float BestBagHandScore(uint8 slot, Item* excludedItem = nullptr);
 
     [[nodiscard]] WeaponLoadoutChoice EvaluateHandItem(uint32 itemId, int32 randomPropertyId,
@@ -50,12 +55,18 @@ public:
 
 private:
     [[nodiscard]] Item* EquippedItem(EquipmentSlots slot) const;
+    void EnsureBagChoices(Item* excludedItem);
     [[nodiscard]] WeaponLoadoutChoice FindBestOffHandInBags(Item* excludedItem);
     [[nodiscard]] WeaponLoadoutChoice FindBestOneHandInBags(Item* excludedItem);
 
 private:
     Player* player_;
     StatsWeightCalculator& calculator_;
+    std::map<std::tuple<uint32, int32, int32>, float> scoreCache_;
+    bool bagCacheValid_ = false;
+    Item* bagCacheExcluded_ = nullptr;
+    WeaponLoadoutChoice bagMainChoice_;
+    WeaponLoadoutChoice bagOffChoice_;
 };
 
 #endif

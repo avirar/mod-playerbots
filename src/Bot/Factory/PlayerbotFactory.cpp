@@ -2614,7 +2614,8 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         for (SlotPick const& mainPick : mainCandidates)
         {
             ItemTemplate const* mainProto = sObjectMgr->GetItemTemplate(mainPick.itemId);
-            if (WeaponLoadout::IsTwoHander(mainProto) && !bot->CanTitanGrip())
+            if (mainProto && WeaponLoadout::IsTwoHander(mainProto) &&
+                !weaponLoadout.CanPairTwoHanderWithOffHand(mainProto))
             {
                 ranked.push_back({mainPick, {}, mainPick.score});
                 continue;
@@ -2684,60 +2685,90 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         ItemTemplate const* selectedMainProto = pick.mainHand.itemId
             ? sObjectMgr->GetItemTemplate(pick.mainHand.itemId)
             : (keepMainHand && currentMh ? currentMh->GetTemplate() : nullptr);
-        bool const selectedMainIsTwoHander =
-            selectedMainProto && WeaponLoadout::IsTwoHander(selectedMainProto) && !bot->CanTitanGrip();
-        bool const keepOffHand = currentOh && !selectedMainIsTwoHander &&
+        bool const selectedMainUnequipsOffHand =
+            selectedMainProto && WeaponLoadout::IsTwoHander(selectedMainProto) &&
+            !weaponLoadout.CanPairTwoHanderWithOffHand(selectedMainProto);
+        bool const keepOffHand = currentOh && !selectedMainUnequipsOffHand &&
             (pick.offHand.itemId == 0 ||
              (pick.offHand.existingItem && pick.offHand.existingItem == currentOh)) &&
             currentOh->GetTemplate() && weaponLoadout.CanUseInOffHand(currentOh->GetTemplate());
+        bool const keepSelectedOffHand = keepOffHand &&
+            (pick.offHand.itemId == 0 || pick.offHand.existingItem == currentOh);
+        bool const equipMainHand = pick.mainHand.itemId && !keepMainHand;
+        bool const equipOffHand = pick.offHand.itemId && !keepSelectedOffHand;
 
-        if (pick.mainHand.itemId && !keepMainHand)
+        if (equipMainHand)
         {
             uint16 dest;
             if (!CanEquipUnseenItem(EQUIPMENT_SLOT_MAINHAND, dest, pick.mainHand.itemId))
                 return;
         }
 
+        auto restoreOldEquip = [&](Item* oldItem, uint8 slot)
+        {
+            if (!oldItem || !oldItem->GetTemplate())
+                return;
+            uint16 const equipPos = uint16((INVENTORY_SLOT_BAG_0 << 8) | slot);
+            if (oldItem->GetPos() != equipPos)
+                bot->SwapItem(oldItem->GetPos(), equipPos);
+        };
+
         if (!keepMainHand && currentMh && !moveOldItemToBag(currentMh))
             return;
         if (!keepOffHand && currentOh && !moveOldItemToBag(currentOh))
-            return;
-
-        if (pick.mainHand.itemId && !keepMainHand)
         {
-            uint16 dest;
-            if (CanEquipUnseenItem(EQUIPMENT_SLOT_MAINHAND, dest, pick.mainHand.itemId))
+            restoreOldEquip(currentMh, EQUIPMENT_SLOT_MAINHAND);
+            return;
+        }
+
+        uint16 mainDest = 0;
+        uint16 offDest = 0;
+        if ((equipMainHand &&
+             !CanEquipUnseenItem(EQUIPMENT_SLOT_MAINHAND, mainDest, pick.mainHand.itemId)) ||
+            (equipOffHand &&
+             !CanEquipUnseenItem(EQUIPMENT_SLOT_OFFHAND, offDest, pick.offHand.itemId)))
+        {
+            restoreOldEquip(currentMh, EQUIPMENT_SLOT_MAINHAND);
+            restoreOldEquip(currentOh, EQUIPMENT_SLOT_OFFHAND);
+            return;
+        }
+
+        Item* equippedNewMain = nullptr;
+        if (equipMainHand)
+        {
+            equippedNewMain = bot->EquipNewItem(mainDest, pick.mainHand.itemId, true);
+            if (!equippedNewMain)
             {
-                if (Item* equipped = bot->EquipNewItem(dest, pick.mainHand.itemId, true))
-                {
-                    if (pick.mainHand.randomProp != 0)
-                    {
-                        uint8 equipSlot = equipped->GetSlot();
-                        bot->_ApplyItemMods(equipped, equipSlot, false);
-                        equipped->SetItemRandomProperties(pick.mainHand.randomProp);
-                        bot->_ApplyItemMods(equipped, equipSlot, true);
-                    }
-                }
+                restoreOldEquip(currentMh, EQUIPMENT_SLOT_MAINHAND);
+                restoreOldEquip(currentOh, EQUIPMENT_SLOT_OFFHAND);
+                return;
+            }
+            if (pick.mainHand.randomProp != 0)
+            {
+                uint8 equipSlot = equippedNewMain->GetSlot();
+                bot->_ApplyItemMods(equippedNewMain, equipSlot, false);
+                equippedNewMain->SetItemRandomProperties(pick.mainHand.randomProp);
+                bot->_ApplyItemMods(equippedNewMain, equipSlot, true);
             }
         }
 
-        bool const keepSelectedOffHand = keepOffHand &&
-            (pick.offHand.itemId == 0 || pick.offHand.existingItem == currentOh);
-        if (pick.offHand.itemId && !keepSelectedOffHand)
+        if (equipOffHand)
         {
-            uint16 dest;
-            if (CanEquipUnseenItem(EQUIPMENT_SLOT_OFFHAND, dest, pick.offHand.itemId))
+            Item* equipped = bot->EquipNewItem(offDest, pick.offHand.itemId, true);
+            if (!equipped)
             {
-                if (Item* equipped = bot->EquipNewItem(dest, pick.offHand.itemId, true))
-                {
-                    if (pick.offHand.randomProp != 0)
-                    {
-                        uint8 equipSlot = equipped->GetSlot();
-                        bot->_ApplyItemMods(equipped, equipSlot, false);
-                        equipped->SetItemRandomProperties(pick.offHand.randomProp);
-                        bot->_ApplyItemMods(equipped, equipSlot, true);
-                    }
-                }
+                if (equippedNewMain)
+                    moveOldItemToBag(equippedNewMain);
+                restoreOldEquip(currentMh, EQUIPMENT_SLOT_MAINHAND);
+                restoreOldEquip(currentOh, EQUIPMENT_SLOT_OFFHAND);
+                return;
+            }
+            if (pick.offHand.randomProp != 0)
+            {
+                uint8 equipSlot = equipped->GetSlot();
+                bot->_ApplyItemMods(equipped, equipSlot, false);
+                equipped->SetItemRandomProperties(pick.offHand.randomProp);
+                bot->_ApplyItemMods(equipped, equipSlot, true);
             }
         }
         bot->AutoUnequipOffhandIfNeed();

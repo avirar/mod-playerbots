@@ -505,29 +505,25 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
         Item* mainHandItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
         ItemTemplate const* mainHandProto = mainHandItem ? mainHandItem->GetTemplate() : nullptr;
         bool const twoHanderEquipped = mainHandProto && WeaponLoadout::IsTwoHander(mainHandProto) &&
-                                       !bot->CanTitanGrip();
+                                       !loadout.CanPairTwoHanderWithOffHand(mainHandProto);
         if (!WeaponLoadout::IsTwoHander(proto) && twoHanderEquipped && choice.currentScore > 0.0f)
         {
-            float bestPartialScore = 0.0f;
-            uint8 bestPartialSlot = NULL_SLOT;
-            auto considerPartialSlot = [&](uint8 slot)
-            {
-                float const score = loadout.Score(proto, randomPropertyId, slot);
-                if (score > bestPartialScore)
-                {
-                    bestPartialScore = score;
-                    bestPartialSlot = slot;
-                }
-            };
-
+            float const threshold = choice.currentScore * FUTURE_HAND_SCORE_RATIO;
+            bool keepForFuture = false;
             if (loadout.CanUseInMainHand(proto))
-                considerPartialSlot(EQUIPMENT_SLOT_MAINHAND);
-            if (loadout.CanUseInOffHand(proto))
-                considerPartialSlot(EQUIPMENT_SLOT_OFFHAND);
+            {
+                float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_MAINHAND);
+                keepForFuture = score > threshold &&
+                                score > loadout.BestBagHandScore(EQUIPMENT_SLOT_MAINHAND, candidateItem);
+            }
+            if (!keepForFuture && loadout.CanUseInOffHand(proto))
+            {
+                float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_OFFHAND);
+                keepForFuture = score > threshold &&
+                                score > loadout.BestBagHandScore(EQUIPMENT_SLOT_OFFHAND, candidateItem);
+            }
 
-            if (bestPartialSlot != NULL_SLOT &&
-                bestPartialScore > choice.currentScore * FUTURE_HAND_SCORE_RATIO &&
-                bestPartialScore > loadout.BestBagHandScore(bestPartialSlot, candidateItem))
+            if (keepForFuture)
                 return ITEM_USAGE_FUTURE;
         }
 

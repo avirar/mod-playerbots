@@ -77,7 +77,8 @@ bool BuyAction::Execute(Event event)
             for (VendorItem const* vendorItem : m_items_sorted)
             {
                 ItemTemplate const* proto = sObjectMgr->GetItemTemplate(vendorItem->item);
-                itemScores[vendorItem->item] = {calculator.CalculateItem(vendorItem->item, 0, -1, true),
+                bool const isHand = proto && WeaponLoadout::IsHandItem(proto);
+                itemScores[vendorItem->item] = {calculator.CalculateItem(vendorItem->item, 0, -1, isHand),
                                                 proto ? proto->ItemLevel : 0};
             }
 
@@ -96,7 +97,8 @@ bool BuyAction::Execute(Event event)
 
             Item* currentMainHand = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
             ItemTemplate const* currentMainProto = currentMainHand ? currentMainHand->GetTemplate() : nullptr;
-            if (currentMainProto && WeaponLoadout::IsTwoHander(currentMainProto) && !bot->CanTitanGrip())
+            if (currentMainProto && WeaponLoadout::IsTwoHander(currentMainProto) &&
+                !loadout.CanPairTwoHanderWithOffHand(currentMainProto))
             {
                 struct VendorHandOffer
                 {
@@ -231,38 +233,29 @@ bool BuyAction::Execute(Event event)
                     ItemUsage usage = AI_VALUE2(ItemUsage, "item usage", tItem->item);
 
                     uint32 invType = proto->InventoryType;
+                    uint32 scoreKey = invType;
 
                     // Reuse the score computed for the sort.
                     float newScore = itemScores.at(proto->ItemId).first;
-
-                    // Skip if we already bought a better item for this slot
-                    if (bestPurchasedItemScore.find(invType) != bestPurchasedItemScore.end() &&
-                        bestPurchasedItemScore[invType] > newScore)
-                    {
-                        break;  // Skip lower-scoring items
-                    }
 
                     if (WeaponLoadout::IsHandItem(proto))
                     {
                         WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, 0);
                         if (choice.valid)
                         {
-                            if (choice.score <= choice.currentScore)
+                            if (choice.score <= choice.currentScore * sPlayerbotAIConfig.EquipUpgradeThreshold)
                                 break;
                             newScore = choice.score;
+                            scoreKey = 1000u + uint32(choice.slot);
                         }
                         else if (usage == ITEM_USAGE_FUTURE)
                         {
-                            float partialScore = 0.0f;
-                            if (loadout.CanUseInMainHand(proto))
-                                partialScore = std::max(
-                                    partialScore, loadout.Score(proto, 0, EQUIPMENT_SLOT_MAINHAND));
-                            if (loadout.CanUseInOffHand(proto))
-                                partialScore = std::max(
-                                    partialScore, loadout.Score(proto, 0, EQUIPMENT_SLOT_OFFHAND));
-                            if (partialScore <= 0.0f)
+                            uint8 partialSlot = NULL_SLOT;
+                            float const partialScore = loadout.BestPartialHandScore(proto, 0, &partialSlot);
+                            if (partialScore <= 0.0f || partialSlot == NULL_SLOT)
                                 break;
                             newScore = partialScore;
+                            scoreKey = 1000u + uint32(partialSlot);
                         }
                         else
                             break;
@@ -286,6 +279,13 @@ bool BuyAction::Execute(Event event)
                             break;
                     }
 
+                    // Skip if we already bought a better item for this slot
+                    if (bestPurchasedItemScore.find(scoreKey) != bestPurchasedItemScore.end() &&
+                        bestPurchasedItemScore[scoreKey] > newScore)
+                    {
+                        break;  // Skip lower-scoring items
+                    }
+
                     uint32 price = proto->BuyPrice;
                     price = uint32(floor(price * bot->GetReputationPriceDiscount(pCreature)));
 
@@ -301,8 +301,6 @@ bool BuyAction::Execute(Event event)
                         case ITEM_USAGE_FUTURE:
                             if (WeaponLoadout::IsHandItem(proto))
                                 needMoneyFor = NeedMoneyFor::gear;
-                            else if (proto->Class == ITEM_CLASS_RECIPE)
-                                needMoneyFor = NeedMoneyFor::tradeskill;
                             break;
                         case ITEM_USAGE_AMMO:
                             needMoneyFor = NeedMoneyFor::ammo;
@@ -329,8 +327,8 @@ bool BuyAction::Execute(Event event)
                     if (!BuyItem(tItems, vendorguid, proto))
                         break;
 
-                    // Store the best item score per InventoryType
-                    bestPurchasedItemScore[invType] = newScore;
+                    // Store the best item score per purchased slot
+                    bestPurchasedItemScore[scoreKey] = newScore;
 
                     if (needMoneyFor == NeedMoneyFor::gear)
                     {

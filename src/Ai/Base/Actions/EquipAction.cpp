@@ -156,7 +156,7 @@ void EquipAction::EquipItem(Item* item)
 
         bool const moveOldMainHandToOffHand =
             choice.slot == EQUIPMENT_SLOT_MAINHAND && oldMainHand && bot->CanDualWield() &&
-            (!WeaponLoadout::IsTwoHander(itemProto) || canTitanGrip) &&
+            (!WeaponLoadout::IsTwoHander(itemProto) || loadout.CanPairTwoHanderWithOffHand(itemProto)) &&
             loadout.CanUseInOffHand(oldMainHand->GetTemplate());
         float const oldMainHandOffHandScore =
             moveOldMainHandToOffHand ? loadout.ScoreItem(oldMainHand, EQUIPMENT_SLOT_OFFHAND) : 0.0f;

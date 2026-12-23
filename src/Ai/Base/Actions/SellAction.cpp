@@ -15,6 +15,17 @@
 #include "ItemVisitors.h"
 #include "Playerbots.h"
 
+namespace
+{
+std::string ItemUsageParam(Item const* item)
+{
+    std::string param = std::to_string(item->GetEntry());
+    if (int32 const randomPropertyId = item->GetItemRandomPropertyId())
+        param += "," + std::to_string(randomPropertyId);
+    return param;
+}
+}
+
 class SellItemsVisitor : public IterateItemsVisitor
 {
 public:
@@ -26,7 +37,7 @@ public:
         return true;
     }
 
-private:
+protected:
     SellAction* action;
 };
 
@@ -83,11 +94,12 @@ public:
 
     bool Visit(Item* item) override
     {
-        ItemUsage usage = context->GetValue<ItemUsage>("item usage", item->GetEntry())->Get();
+        ItemUsage usage = context->GetValue<ItemUsage>("item usage", ItemUsageParam(item))->Get();
         if (usage != ITEM_USAGE_VENDOR && usage != ITEM_USAGE_AH)
             return true;
 
-        return SellItemsVisitor::Visit(item);
+        action->Sell(item, usage);
+        return true;
     }
 };
 
@@ -177,15 +189,20 @@ void SellAction::Sell(Item* item, bool force)
     if (!item)
         return;
 
+    Sell(item, context->GetValue<ItemUsage>("item usage", ItemUsageParam(item))->Get(), force);
+}
+
+void SellAction::Sell(Item* item, ItemUsage usage, bool force)
+{
+    if (!item)
+        return;
+
+    if (usage == ITEM_USAGE_FUTURE)
+        return;
+
     std::ostringstream out;
     uint32 itemId = item->GetEntry();
     ItemTemplate const* proto = item->GetTemplate();
-
-    std::string itemUsageParam = std::to_string(itemId);
-    if (item->GetItemRandomPropertyId() != 0)
-        itemUsageParam += "," + std::to_string(item->GetItemRandomPropertyId());
-    if (context->GetValue<ItemUsage>("item usage", itemUsageParam)->Get() == ITEM_USAGE_FUTURE)
-        return;
 
     uint32 keepRequirement = force ? 0 : GetQuestItemRequirement(itemId);
 

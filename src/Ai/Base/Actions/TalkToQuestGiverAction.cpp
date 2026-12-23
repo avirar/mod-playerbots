@@ -188,9 +188,14 @@ void TalkToQuestGiverAction::RewardMultipleItem(Quest const* quest, Object* ques
                 uint8 rewardSlot = NULL_SLOT;
                 if (rewardProto)
                     rewardSlot = botAI->FindEquipSlot(rewardProto, NULL_SLOT, true);
-                float score = rewardProto && WeaponLoadout::IsHandItem(rewardProto)
-                    ? loadout.EvaluateHandItem(itemId, 0).score
-                    : calc.CalculateItem(itemId, 0, rewardSlot);
+                float score = 0.0f;
+                if (rewardProto && WeaponLoadout::IsHandItem(rewardProto))
+                {
+                    WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(itemId, 0);
+                    score = choice.valid ? choice.score : loadout.BestPartialHandScore(rewardProto, 0);
+                }
+                else
+                    score = calc.CalculateItem(itemId, 0, rewardSlot);
                 if (score > bestScore)
                 {
                     bestScore = score;

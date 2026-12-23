@@ -90,10 +90,7 @@ bool WeaponLoadout::CanUseInOffHand(ItemTemplate const* proto) const
                 return false;
             return sRandomItemMgr.CanEquipWeapon(proto, player_->getClass());
         case INVTYPE_2HWEAPON:
-            if (!player_->CanDualWield() || !player_->CanTitanGrip())
-                return false;
-            if (proto->SubClass != ITEM_SUBCLASS_WEAPON_AXE2 && proto->SubClass != ITEM_SUBCLASS_WEAPON_MACE2 &&
-                proto->SubClass != ITEM_SUBCLASS_WEAPON_SWORD2)
+            if (!player_->CanDualWield() || !CanPairTwoHanderWithOffHand(proto))
                 return false;
             return sRandomItemMgr.CanEquipWeapon(proto, player_->getClass());
         default:
@@ -101,12 +98,28 @@ bool WeaponLoadout::CanUseInOffHand(ItemTemplate const* proto) const
     }
 }
 
+bool WeaponLoadout::CanPairTwoHanderWithOffHand(ItemTemplate const* proto) const
+{
+    if (!IsTwoHander(proto) || !player_ || !player_->CanTitanGrip())
+        return false;
+
+    return proto->SubClass == ITEM_SUBCLASS_WEAPON_AXE2 || proto->SubClass == ITEM_SUBCLASS_WEAPON_MACE2 ||
+           proto->SubClass == ITEM_SUBCLASS_WEAPON_SWORD2;
+}
+
 float WeaponLoadout::Score(uint32 itemId, int32 randomPropertyId, int32 slot)
 {
     if (!itemId || !sObjectMgr->GetItemTemplate(itemId))
         return 0.0f;
 
-    return calculator_.CalculateItem(itemId, randomPropertyId, slot, true);
+    auto const key = std::make_tuple(itemId, randomPropertyId, slot);
+    auto const itr = scoreCache_.find(key);
+    if (itr != scoreCache_.end())
+        return itr->second;
+
+    float const score = calculator_.CalculateItem(itemId, randomPropertyId, slot, true);
+    scoreCache_.emplace(key, score);
+    return score;
 }
 
 float WeaponLoadout::Score(ItemTemplate const* proto, int32 randomPropertyId, int32 slot)
@@ -139,7 +152,7 @@ float WeaponLoadout::ScoreLoadout(uint32 mainHandItemId, int32 mainHandRandomPro
     if (!offHandProto)
         return score;
 
-    if (IsTwoHander(mainHandProto) && !(player_ && player_->CanTitanGrip()))
+    if (IsTwoHander(mainHandProto) && !CanPairTwoHanderWithOffHand(mainHandProto))
         return score;
 
     if (!CanUseInOffHand(offHandProto))
@@ -155,11 +168,41 @@ Item* WeaponLoadout::EquippedItem(EquipmentSlots slot) const
 
 float WeaponLoadout::ScoreEquippedLoadout()
 {
+    scoreCache_.clear();
+    bagCacheValid_ = false;
+    bagCacheExcluded_ = nullptr;
     Item* mainHand = EquippedItem(EQUIPMENT_SLOT_MAINHAND);
     Item* offHand = EquippedItem(EQUIPMENT_SLOT_OFFHAND);
 
     return ScoreLoadout(mainHand ? mainHand->GetEntry() : 0, mainHand ? mainHand->GetItemRandomPropertyId() : 0,
                         offHand ? offHand->GetEntry() : 0, offHand ? offHand->GetItemRandomPropertyId() : 0);
+}
+
+float WeaponLoadout::BestPartialHandScore(ItemTemplate const* proto, int32 randomPropertyId, uint8* bestSlot)
+{
+    float bestScore = 0.0f;
+    uint8 slot = NULL_SLOT;
+    if (CanUseInMainHand(proto))
+    {
+        float const score = Score(proto, randomPropertyId, EQUIPMENT_SLOT_MAINHAND);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            slot = EQUIPMENT_SLOT_MAINHAND;
+        }
+    }
+    if (CanUseInOffHand(proto))
+    {
+        float const score = Score(proto, randomPropertyId, EQUIPMENT_SLOT_OFFHAND);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            slot = EQUIPMENT_SLOT_OFFHAND;
+        }
+    }
+    if (bestSlot)
+        *bestSlot = slot;
+    return bestScore;
 }
 
 float WeaponLoadout::BestBagHandScore(uint8 slot, Item* excludedItem)
@@ -179,11 +222,17 @@ float WeaponLoadout::BestBagHandScore(uint8 slot, Item* excludedItem)
     return 0.0f;
 }
 
-WeaponLoadoutChoice WeaponLoadout::FindBestOffHandInBags(Item* excludedItem)
+void WeaponLoadout::EnsureBagChoices(Item* excludedItem)
 {
-    WeaponLoadoutChoice best;
+    if (bagCacheValid_ && bagCacheExcluded_ == excludedItem)
+        return;
+
+    bagCacheValid_ = true;
+    bagCacheExcluded_ = excludedItem;
+    bagMainChoice_ = WeaponLoadoutChoice();
+    bagOffChoice_ = WeaponLoadoutChoice();
     if (!player_)
-        return best;
+        return;
 
     ForEachBagItem(player_,
                    [&](Item* item)
@@ -191,52 +240,47 @@ WeaponLoadoutChoice WeaponLoadout::FindBestOffHandInBags(Item* excludedItem)
                        if (!item || item == excludedItem || !item->GetTemplate())
                            return;
                        ItemTemplate const* proto = item->GetTemplate();
-                       if (!CanUseInOffHand(proto))
-                           return;
-                       float const score =
-                           Score(proto->ItemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_OFFHAND);
-                       if (!best.valid || score > best.score)
+                       if (!IsTwoHander(proto) && CanUseInMainHand(proto))
                        {
-                           best.valid = true;
-                           best.score = score;
-                           best.itemId = proto->ItemId;
-                           best.randomPropertyId = item->GetItemRandomPropertyId();
-                           best.slot = EQUIPMENT_SLOT_OFFHAND;
-                           best.item = item;
+                           float const score =
+                               Score(proto->ItemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_MAINHAND);
+                           if (!bagMainChoice_.valid || score > bagMainChoice_.score)
+                           {
+                               bagMainChoice_.valid = true;
+                               bagMainChoice_.score = score;
+                               bagMainChoice_.itemId = proto->ItemId;
+                               bagMainChoice_.randomPropertyId = item->GetItemRandomPropertyId();
+                               bagMainChoice_.slot = EQUIPMENT_SLOT_MAINHAND;
+                               bagMainChoice_.item = item;
+                           }
+                       }
+                       if (CanUseInOffHand(proto))
+                       {
+                           float const score =
+                               Score(proto->ItemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_OFFHAND);
+                           if (!bagOffChoice_.valid || score > bagOffChoice_.score)
+                           {
+                               bagOffChoice_.valid = true;
+                               bagOffChoice_.score = score;
+                               bagOffChoice_.itemId = proto->ItemId;
+                               bagOffChoice_.randomPropertyId = item->GetItemRandomPropertyId();
+                               bagOffChoice_.slot = EQUIPMENT_SLOT_OFFHAND;
+                               bagOffChoice_.item = item;
+                           }
                        }
                    });
+}
 
-    return best;
+WeaponLoadoutChoice WeaponLoadout::FindBestOffHandInBags(Item* excludedItem)
+{
+    EnsureBagChoices(excludedItem);
+    return bagOffChoice_;
 }
 
 WeaponLoadoutChoice WeaponLoadout::FindBestOneHandInBags(Item* excludedItem)
 {
-    WeaponLoadoutChoice best;
-    if (!player_)
-        return best;
-
-    ForEachBagItem(player_,
-                   [&](Item* item)
-                   {
-                       if (!item || item == excludedItem || !item->GetTemplate())
-                           return;
-                       ItemTemplate const* proto = item->GetTemplate();
-                       if (IsTwoHander(proto) || !CanUseInMainHand(proto))
-                           return;
-                       float const score =
-                           Score(proto->ItemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_MAINHAND);
-                       if (!best.valid || score > best.score)
-                       {
-                           best.valid = true;
-                           best.score = score;
-                           best.itemId = proto->ItemId;
-                           best.randomPropertyId = item->GetItemRandomPropertyId();
-                           best.slot = EQUIPMENT_SLOT_MAINHAND;
-                           best.item = item;
-                       }
-                   });
-
-    return best;
+    EnsureBagChoices(excludedItem);
+    return bagMainChoice_;
 }
 
 WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomPropertyId, Item* excludedItem)
@@ -287,7 +331,7 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
         {
             uint32 pairedOffHandId = 0;
             int32 pairedOffHandProp = 0;
-            if (player_->CanTitanGrip() && offHandItem && offHandProto && CanUseInOffHand(offHandProto))
+            if (CanPairTwoHanderWithOffHand(proto) && offHandItem && offHandProto && CanUseInOffHand(offHandProto))
             {
                 pairedOffHandId = currentOffHand();
                 pairedOffHandProp = currentOffHandProp();
@@ -296,7 +340,8 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
                      NULL_SLOT, mainHandItem);
         }
 
-        if (canOffHand && mainHandItem && (!IsTwoHander(mainHandProto) || player_->CanTitanGrip()))
+        if (canOffHand && mainHandItem &&
+            (!IsTwoHander(mainHandProto) || CanPairTwoHanderWithOffHand(mainHandProto)))
         {
             consider(EQUIPMENT_SLOT_OFFHAND, currentMainHand(), currentMainHandProp(), itemId, randomPropertyId,
                      nullptr, NULL_SLOT, offHandItem);
@@ -327,7 +372,8 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
             }
         }
 
-        bool const replacingTwoHander = mainHandProto && IsTwoHander(mainHandProto) && !player_->CanTitanGrip();
+        bool const replacingTwoHander =
+            mainHandProto && IsTwoHander(mainHandProto) && !CanPairTwoHanderWithOffHand(mainHandProto);
         if (!replacingTwoHander || pairedOffHandProto)
         {
             uint32 const pairedOffHandId = pairedOffHandProto ? pairedOffHandProto->ItemId : 0;
@@ -344,7 +390,7 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
             if (!canMainHand)
                 consider(EQUIPMENT_SLOT_OFFHAND, 0, 0, itemId, randomPropertyId, nullptr, NULL_SLOT, offHandItem);
         }
-        else if (!IsTwoHander(mainHandProto) || player_->CanTitanGrip())
+        else if (!IsTwoHander(mainHandProto) || CanPairTwoHanderWithOffHand(mainHandProto))
         {
             consider(EQUIPMENT_SLOT_OFFHAND, currentMainHand(), currentMainHandProp(), itemId, randomPropertyId,
                      nullptr, NULL_SLOT, offHandItem);
