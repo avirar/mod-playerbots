@@ -40,6 +40,7 @@ public:
     [[nodiscard]] bool CanUseInMainHand(ItemTemplate const* proto) const;
     [[nodiscard]] bool CanUseInOffHand(ItemTemplate const* proto) const;
     [[nodiscard]] bool CanPairTwoHanderWithOffHand(ItemTemplate const* proto) const;
+    [[nodiscard]] bool MainHandAllowsOffHand(ItemTemplate const* proto) const;
 
     float Score(uint32 itemId, int32 randomPropertyId, int32 slot);
     float Score(ItemTemplate const* proto, int32 randomPropertyId, int32 slot);

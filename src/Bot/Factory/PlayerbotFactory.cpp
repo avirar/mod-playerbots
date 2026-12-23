@@ -2614,8 +2614,7 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
         for (SlotPick const& mainPick : mainCandidates)
         {
             ItemTemplate const* mainProto = sObjectMgr->GetItemTemplate(mainPick.itemId);
-            if (mainProto && WeaponLoadout::IsTwoHander(mainProto) &&
-                !weaponLoadout.CanPairTwoHanderWithOffHand(mainProto))
+            if (mainProto && !weaponLoadout.MainHandAllowsOffHand(mainProto))
             {
                 ranked.push_back({mainPick, {}, mainPick.score});
                 continue;
@@ -2686,8 +2685,7 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool second_chance)
             ? sObjectMgr->GetItemTemplate(pick.mainHand.itemId)
             : (keepMainHand && currentMh ? currentMh->GetTemplate() : nullptr);
         bool const selectedMainUnequipsOffHand =
-            selectedMainProto && WeaponLoadout::IsTwoHander(selectedMainProto) &&
-            !weaponLoadout.CanPairTwoHanderWithOffHand(selectedMainProto);
+            selectedMainProto && !weaponLoadout.MainHandAllowsOffHand(selectedMainProto);
         bool const keepOffHand = currentOh && !selectedMainUnequipsOffHand &&
             (pick.offHand.itemId == 0 ||
              (pick.offHand.existingItem && pick.offHand.existingItem == currentOh)) &&

@@ -501,36 +501,41 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
     Item* candidateItem = CurrentItem(proto);
     WeaponLoadout loadout(bot, calculator);
     WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, randomPropertyId, candidateItem);
+    Item* mainHandItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+    ItemTemplate const* mainHandProto = mainHandItem ? mainHandItem->GetTemplate() : nullptr;
+    bool const twoHanderEquipped = mainHandProto && WeaponLoadout::IsTwoHander(mainHandProto) &&
+                                   !loadout.CanPairTwoHanderWithOffHand(mainHandProto);
+    auto const shouldKeepFutureHand = [&]() -> bool
+    {
+        if (WeaponLoadout::IsTwoHander(proto) || !twoHanderEquipped || choice.currentScore <= 0.0f)
+            return false;
+
+        if (loadout.CanUseInMainHand(proto) && loadout.MainHandAllowsOffHand(proto))
+        {
+            float const threshold = choice.currentScore * FUTURE_MAIN_HAND_SCORE_RATIO;
+            float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_MAINHAND);
+            if (score > threshold && score > loadout.BestBagHandScore(EQUIPMENT_SLOT_MAINHAND, candidateItem))
+                return true;
+        }
+
+        if (loadout.CanUseInOffHand(proto))
+        {
+            // Off-hand armor uses the off-hand share; dual-wield weapons use the main-hand share.
+            float const ratio = proto->Class == ITEM_CLASS_ARMOR ? FUTURE_OFF_HAND_SCORE_RATIO
+                                                                 : FUTURE_MAIN_HAND_SCORE_RATIO;
+            float const threshold = choice.currentScore * ratio;
+            float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_OFFHAND);
+            if (score > threshold && score > loadout.BestBagHandScore(EQUIPMENT_SLOT_OFFHAND, candidateItem))
+                return true;
+        }
+
+        return false;
+    };
+
     if (!choice.valid)
     {
-        Item* mainHandItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
-        ItemTemplate const* mainHandProto = mainHandItem ? mainHandItem->GetTemplate() : nullptr;
-        bool const twoHanderEquipped = mainHandProto && WeaponLoadout::IsTwoHander(mainHandProto) &&
-                                       !loadout.CanPairTwoHanderWithOffHand(mainHandProto);
-        if (!WeaponLoadout::IsTwoHander(proto) && twoHanderEquipped && choice.currentScore > 0.0f)
-        {
-            bool keepForFuture = false;
-            if (loadout.CanUseInMainHand(proto))
-            {
-                float const threshold = choice.currentScore * FUTURE_MAIN_HAND_SCORE_RATIO;
-                float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_MAINHAND);
-                keepForFuture = score > threshold &&
-                                score > loadout.BestBagHandScore(EQUIPMENT_SLOT_MAINHAND, candidateItem);
-            }
-            if (!keepForFuture && loadout.CanUseInOffHand(proto))
-            {
-                // Off-hand armor uses the off-hand share; dual-wield weapons use the main-hand share.
-                float const ratio = proto->Class == ITEM_CLASS_ARMOR ? FUTURE_OFF_HAND_SCORE_RATIO
-                                                                     : FUTURE_MAIN_HAND_SCORE_RATIO;
-                float const threshold = choice.currentScore * ratio;
-                float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_OFFHAND);
-                keepForFuture = score > threshold &&
-                                score > loadout.BestBagHandScore(EQUIPMENT_SLOT_OFFHAND, candidateItem);
-            }
-
-            if (keepForFuture)
-                return ITEM_USAGE_FUTURE;
-        }
+        if (shouldKeepFutureHand())
+            return ITEM_USAGE_FUTURE;
 
         return ITEM_USAGE_NONE;
     }
@@ -580,6 +585,9 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
 
     if (oldItemIsBroken && !itemIsBroken)
         return ITEM_USAGE_EQUIP;
+
+    if (shouldKeepFutureHand())
+        return ITEM_USAGE_FUTURE;
 
     return ITEM_USAGE_NONE;
 }

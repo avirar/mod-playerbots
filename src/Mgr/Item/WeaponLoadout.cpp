@@ -107,6 +107,21 @@ bool WeaponLoadout::CanPairTwoHanderWithOffHand(ItemTemplate const* proto) const
            proto->SubClass == ITEM_SUBCLASS_WEAPON_SWORD2;
 }
 
+bool WeaponLoadout::MainHandAllowsOffHand(ItemTemplate const* proto) const
+{
+    if (!proto || proto->Class != ITEM_CLASS_WEAPON)
+        return false;
+
+    if (proto->SubClass == ITEM_SUBCLASS_WEAPON_POLEARM || proto->SubClass == ITEM_SUBCLASS_WEAPON_STAFF ||
+        proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE)
+        return false;
+
+    if (IsTwoHander(proto))
+        return CanPairTwoHanderWithOffHand(proto);
+
+    return true;
+}
+
 float WeaponLoadout::Score(uint32 itemId, int32 randomPropertyId, int32 slot)
 {
     if (!itemId || !sObjectMgr->GetItemTemplate(itemId))
@@ -152,7 +167,7 @@ float WeaponLoadout::ScoreLoadout(uint32 mainHandItemId, int32 mainHandRandomPro
     if (!offHandProto)
         return score;
 
-    if (IsTwoHander(mainHandProto) && !CanPairTwoHanderWithOffHand(mainHandProto))
+    if (!MainHandAllowsOffHand(mainHandProto))
         return score;
 
     if (!CanUseInOffHand(offHandProto))
@@ -240,7 +255,7 @@ void WeaponLoadout::EnsureBagChoices(Item* excludedItem)
                        if (!item || item == excludedItem || !item->GetTemplate())
                            return;
                        ItemTemplate const* proto = item->GetTemplate();
-                       if (!IsTwoHander(proto) && CanUseInMainHand(proto))
+                       if (!IsTwoHander(proto) && CanUseInMainHand(proto) && MainHandAllowsOffHand(proto))
                        {
                            float const score =
                                Score(proto->ItemId, item->GetItemRandomPropertyId(), EQUIPMENT_SLOT_MAINHAND);
@@ -340,8 +355,7 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
                      NULL_SLOT, mainHandItem);
         }
 
-        if (canOffHand && mainHandItem &&
-            (!IsTwoHander(mainHandProto) || CanPairTwoHanderWithOffHand(mainHandProto)))
+        if (canOffHand && mainHandItem && MainHandAllowsOffHand(mainHandProto))
         {
             consider(EQUIPMENT_SLOT_OFFHAND, currentMainHand(), currentMainHandProp(), itemId, randomPropertyId,
                      nullptr, NULL_SLOT, offHandItem);
@@ -356,19 +370,22 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
         ItemTemplate const* pairedOffHandProto = nullptr;
         int32 pairedOffHandProp = 0;
 
-        if (offHandItem && offHandProto && CanUseInOffHand(offHandProto))
+        if (MainHandAllowsOffHand(proto))
         {
-            pairedOffHandProto = offHandProto;
-            pairedOffHandProp = currentOffHandProp();
-        }
-        else
-        {
-            WeaponLoadoutChoice bagOffHand = FindBestOffHandInBags(excludedItem);
-            if (bagOffHand.valid)
+            if (offHandItem && offHandProto && CanUseInOffHand(offHandProto))
             {
-                pairedOffHandItem = bagOffHand.item;
-                pairedOffHandProto = sObjectMgr->GetItemTemplate(bagOffHand.itemId);
-                pairedOffHandProp = bagOffHand.randomPropertyId;
+                pairedOffHandProto = offHandProto;
+                pairedOffHandProp = currentOffHandProp();
+            }
+            else
+            {
+                WeaponLoadoutChoice bagOffHand = FindBestOffHandInBags(excludedItem);
+                if (bagOffHand.valid)
+                {
+                    pairedOffHandItem = bagOffHand.item;
+                    pairedOffHandProto = sObjectMgr->GetItemTemplate(bagOffHand.itemId);
+                    pairedOffHandProp = bagOffHand.randomPropertyId;
+                }
             }
         }
 
@@ -390,7 +407,7 @@ WeaponLoadoutChoice WeaponLoadout::EvaluateHandItem(uint32 itemId, int32 randomP
             if (!canMainHand)
                 consider(EQUIPMENT_SLOT_OFFHAND, 0, 0, itemId, randomPropertyId, nullptr, NULL_SLOT, offHandItem);
         }
-        else if (!IsTwoHander(mainHandProto) || CanPairTwoHanderWithOffHand(mainHandProto))
+        else if (MainHandAllowsOffHand(mainHandProto))
         {
             consider(EQUIPMENT_SLOT_OFFHAND, currentMainHand(), currentMainHandProp(), itemId, randomPropertyId,
                      nullptr, NULL_SLOT, offHandItem);

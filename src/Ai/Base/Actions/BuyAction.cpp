@@ -116,7 +116,7 @@ bool BuyAction::Execute(Event event)
                         continue;
                     if ((proto->InventoryType == INVTYPE_WEAPON ||
                          proto->InventoryType == INVTYPE_WEAPONMAINHAND) &&
-                        loadout.CanUseInMainHand(proto))
+                        loadout.CanUseInMainHand(proto) && loadout.MainHandAllowsOffHand(proto))
                     {
                         mainOffers.push_back({vendorItem, proto,
                                               loadout.Score(proto->ItemId, 0, EQUIPMENT_SLOT_MAINHAND)});
