@@ -245,9 +245,27 @@ bool BuyAction::Execute(Event event)
                     if (WeaponLoadout::IsHandItem(proto))
                     {
                         WeaponLoadoutChoice const choice = loadout.EvaluateHandItem(proto->ItemId, 0);
-                        if (!choice.valid || choice.score <= choice.currentScore)
+                        if (choice.valid)
+                        {
+                            if (choice.score <= choice.currentScore)
+                                break;
+                            newScore = choice.score;
+                        }
+                        else if (usage == ITEM_USAGE_FUTURE)
+                        {
+                            float partialScore = 0.0f;
+                            if (loadout.CanUseInMainHand(proto))
+                                partialScore = std::max(
+                                    partialScore, loadout.Score(proto, 0, EQUIPMENT_SLOT_MAINHAND));
+                            if (loadout.CanUseInOffHand(proto))
+                                partialScore = std::max(
+                                    partialScore, loadout.Score(proto, 0, EQUIPMENT_SLOT_OFFHAND));
+                            if (partialScore <= 0.0f)
+                                break;
+                            newScore = partialScore;
+                        }
+                        else
                             break;
-                        newScore = choice.score;
                     }
                     else
                     {
@@ -279,6 +297,12 @@ bool BuyAction::Execute(Event event)
                         case ITEM_USAGE_BAD_EQUIP:
                         case ITEM_USAGE_BROKEN_EQUIP:
                             needMoneyFor = NeedMoneyFor::gear;
+                            break;
+                        case ITEM_USAGE_FUTURE:
+                            if (WeaponLoadout::IsHandItem(proto))
+                                needMoneyFor = NeedMoneyFor::gear;
+                            else if (proto->Class == ITEM_CLASS_RECIPE)
+                                needMoneyFor = NeedMoneyFor::tradeskill;
                             break;
                         case ITEM_USAGE_AMMO:
                             needMoneyFor = NeedMoneyFor::ammo;

@@ -71,7 +71,8 @@ bool LootRollAction::Execute(Event /*event*/)
             {
                 case ITEM_CLASS_WEAPON:
                 case ITEM_CLASS_ARMOR:
-                    if (usage == ITEM_USAGE_EQUIP || usage == ITEM_USAGE_REPLACE || usage == ITEM_USAGE_BAD_EQUIP)
+                    if (usage == ITEM_USAGE_EQUIP || usage == ITEM_USAGE_REPLACE ||
+                        usage == ITEM_USAGE_BAD_EQUIP || usage == ITEM_USAGE_FUTURE)
                     {
                         if (!RollUniqueCheck(proto, bot))
                             vote = NEED;
@@ -150,8 +151,10 @@ RollVote LootRollAction::CalculateRollVote(ItemTemplate const* proto, ItemUsage 
         case ITEM_USAGE_BAD_EQUIP:
             needVote = NEED;
             break;
-        case ITEM_USAGE_SKILL:
         case ITEM_USAGE_FUTURE:
+            needVote = (proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR) ? NEED : GREED;
+            break;
+        case ITEM_USAGE_SKILL:
         case ITEM_USAGE_USE:
         case ITEM_USAGE_AH:
         case ITEM_USAGE_VENDOR:
