@@ -23,9 +23,10 @@
 
 namespace
 {
-// A lone one-hand or off-hand item is worth keeping while waiting for its pair
-// only if it is a meaningful share of the equipped two-hander it would replace.
-constexpr float FUTURE_HAND_SCORE_RATIO = 0.5f;
+// A lone hand item can wait for its pair only if it covers its share of the equipped two-hander.
+// The shares sum to 1.0; dual-wield weapons use the main-hand share.
+constexpr float FUTURE_MAIN_HAND_SCORE_RATIO = 0.79f;
+constexpr float FUTURE_OFF_HAND_SCORE_RATIO = 0.21f;
 }
 
 static bool IsRoguePoison(ItemTemplate const* proto);
@@ -508,16 +509,20 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
                                        !loadout.CanPairTwoHanderWithOffHand(mainHandProto);
         if (!WeaponLoadout::IsTwoHander(proto) && twoHanderEquipped && choice.currentScore > 0.0f)
         {
-            float const threshold = choice.currentScore * FUTURE_HAND_SCORE_RATIO;
             bool keepForFuture = false;
             if (loadout.CanUseInMainHand(proto))
             {
+                float const threshold = choice.currentScore * FUTURE_MAIN_HAND_SCORE_RATIO;
                 float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_MAINHAND);
                 keepForFuture = score > threshold &&
                                 score > loadout.BestBagHandScore(EQUIPMENT_SLOT_MAINHAND, candidateItem);
             }
             if (!keepForFuture && loadout.CanUseInOffHand(proto))
             {
+                // Off-hand armor uses the off-hand share; dual-wield weapons use the main-hand share.
+                float const ratio = proto->Class == ITEM_CLASS_ARMOR ? FUTURE_OFF_HAND_SCORE_RATIO
+                                                                     : FUTURE_MAIN_HAND_SCORE_RATIO;
+                float const threshold = choice.currentScore * ratio;
                 float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_OFFHAND);
                 keepForFuture = score > threshold &&
                                 score > loadout.BestBagHandScore(EQUIPMENT_SLOT_OFFHAND, candidateItem);
