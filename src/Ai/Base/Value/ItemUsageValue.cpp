@@ -24,7 +24,11 @@
 namespace
 {
 // A lone hand item can wait for its pair only if it covers its share of the equipped two-hander.
-// The shares sum to 1.0; dual-wield weapons use the main-hand share.
+// The shares sum to 1.0. Levels 1-60 use the old-world split; levels 61-80 use the TBC/WotLK split.
+// Dual-wield weapons use the main-hand share.
+constexpr uint8 FUTURE_HAND_LOW_LEVEL_MAX = 60;
+constexpr float FUTURE_MAIN_HAND_SCORE_RATIO_LOW_LEVEL = 0.55f;
+constexpr float FUTURE_OFF_HAND_SCORE_RATIO_LOW_LEVEL = 0.45f;
 constexpr float FUTURE_MAIN_HAND_SCORE_RATIO = 0.79f;
 constexpr float FUTURE_OFF_HAND_SCORE_RATIO = 0.21f;
 }
@@ -509,9 +513,15 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
         if (WeaponLoadout::IsTwoHander(proto) || !mainHandBlocksOffHand || choice.currentScore <= 0.0f)
             return false;
 
+        bool const lowLevelBracket = bot->GetLevel() <= FUTURE_HAND_LOW_LEVEL_MAX;
+        float const mainHandRatio = lowLevelBracket ? FUTURE_MAIN_HAND_SCORE_RATIO_LOW_LEVEL
+                                                    : FUTURE_MAIN_HAND_SCORE_RATIO;
+        float const offHandRatio = lowLevelBracket ? FUTURE_OFF_HAND_SCORE_RATIO_LOW_LEVEL
+                                                   : FUTURE_OFF_HAND_SCORE_RATIO;
+
         if (loadout.CanUseInMainHand(proto) && loadout.MainHandAllowsOffHand(proto))
         {
-            float const threshold = choice.currentScore * FUTURE_MAIN_HAND_SCORE_RATIO;
+            float const threshold = choice.currentScore * mainHandRatio;
             float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_MAINHAND);
             if (score > threshold && score > loadout.BestBagHandScore(EQUIPMENT_SLOT_MAINHAND, candidateItem))
                 return true;
@@ -520,8 +530,7 @@ ItemUsage ItemUsageValue::QueryItemUsageForHandItem(ItemTemplate const* proto, i
         if (loadout.CanUseInOffHand(proto))
         {
             // Off-hand armor uses the off-hand share; dual-wield weapons use the main-hand share.
-            float const ratio = proto->Class == ITEM_CLASS_ARMOR ? FUTURE_OFF_HAND_SCORE_RATIO
-                                                                 : FUTURE_MAIN_HAND_SCORE_RATIO;
+            float const ratio = proto->Class == ITEM_CLASS_ARMOR ? offHandRatio : mainHandRatio;
             float const threshold = choice.currentScore * ratio;
             float const score = loadout.Score(proto, randomPropertyId, EQUIPMENT_SLOT_OFFHAND);
             if (score > threshold && score > loadout.BestBagHandScore(EQUIPMENT_SLOT_OFFHAND, candidateItem))
